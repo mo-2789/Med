@@ -1157,7 +1157,7 @@ document.getElementById("authRoot").addEventListener("click", async e => {
 
   else if (act === "google") {
     if (cloudMode === "supabase" && supaClient) {
-      const { error } = await supaClient.auth.signInWithOAuth({ provider: "google", options: { redirectTo: window.location.href } });
+      const { error } = await supaClient.auth.signInWithOAuth({ provider: "google", options: { redirectTo: window.location.origin + window.location.pathname } });
       if (error) toast(error.message);
     } else {
       openGoogleDemoChooser();
