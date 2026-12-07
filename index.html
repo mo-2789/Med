@@ -1064,6 +1064,54 @@ function applyDocThemeLang() {
   document.querySelector('meta[name="theme-color"]').content = UI.theme === "dark" ? "#070b16" : "#f2f5fb";
 }
 
+async function setProfileCloud(id, fields) {
+  if (!supaClient) return true;
+  const { error } = await supaClient.from("profiles").update(fields).eq("id", id);
+  if (error) { alert(ar("فشل التحديث على السحابة: ", "Cloud update failed: ") + error.message); return false; }
+  return true;
+}
+async function approveStudent(id, plan) {
+  const u = DB.users.find(x => x.id === id);
+  if (!u) return;
+  if (!(await setProfileCloud(id, { status: "active", plan }))) return;
+  u.status = "active"; u.plan = plan;
+  saveDB(); renderApp();
+  toast(ar("تمت الموافقة على الطالب ✓", "Student approved ✓"));
+}
+async function rejectStudent(id) {
+  const u = DB.users.find(x => x.id === id);
+  if (!u) return;
+  if (!(await setProfileCloud(id, { status: "suspended" }))) return;
+  u.status = "suspended";
+  saveDB(); renderApp();
+  toast(ar("تم رفض الطلب", "Request rejected"));
+}
+async function refreshFromCloud() {
+  if (!supaClient) return;
+  try {
+    const { data: { user: sUser } } = await supaClient.auth.getUser();
+    if (!sUser) return;
+    const { data: me } = await supaClient.from("profiles").select("*").eq("id", sUser.id).maybeSingle();
+    const local = DB.users.find(x => x.id === sUser.id);
+    if (me && local) { local.status = me.status || local.status; local.plan = me.plan || local.plan; }
+    if (isAdmin()) {
+      const { data: all } = await supaClient.from("profiles").select("*");
+      (all || []).forEach(p => {
+        let u = DB.users.find(x => x.id === p.id);
+        if (!u) {
+          u = { id: p.id, name: p.name || p.email || "Student", email: p.email || "", password: "", phone: p.phone || "",
+                avatar: p.avatar || "🩺", role: p.role || "student", provider: p.provider || "email",
+                status: p.status || "pending", plan: p.plan || null, createdAt: Date.now(), lastActive: Date.now() };
+          DB.users.push(u); ensureUserProgress(u.id);
+        } else {
+          u.status = p.status || u.status; u.plan = p.plan || u.plan; u.name = p.name || u.name;
+        }
+      });
+    }
+    saveDB(); renderApp();
+  } catch (e) { console.error("REFRESH ERROR:", e); }
+}
+
 function renderRoot() {
   applyDocThemeLang();
   const user = getCurrentUser();
@@ -1077,6 +1125,7 @@ function renderRoot() {
     if (!exam.active) {
       document.getElementById("shell").hidden = false;
       renderApp(true);
+      refreshFromCloud();
     }
   }
 }
@@ -1479,11 +1528,16 @@ function renderAdminStudents(students) {
                   <td><span class="badge ${st.avgMastery >= 80 ? "badge-ok" : st.avgMastery >= 50 ? "badge-warn" : "badge-no"}">${st.avgMastery}%</span></td>
                   <td style="font-family:var(--mono);font-size:13px">${st.attempts} / <span style="color:var(--no)">${st.mistakes}</span></td>
                   <td class="mu" style="font-size:12px">${timeAgo(u.lastActive)}</td>
-                  <td><span class="badge ${u.status === "active" ? "badge-ok" : "badge-no"}">${u.status === "active" ? ar("نشط", "Active") : ar("موقوف", "Suspended")}</span></td>
+                  <td><span class="badge ${u.status === "active" ? "badge-ok" : u.status === "pending" ? "badge-warn" : "badge-no"}">${u.status === "active" ? ar("نشط", "Active") : u.status === "pending" ? ar("قيد المراجعة", "Pending") : ar("موقوف", "Suspended")}</span></td>
                   <td>
                     <div class="row" style="gap:6px;flex-wrap:nowrap">
                       <button class="btn-soft btn-sm" data-act="viewStudent" data-id="${u.id}">${ar("التفاصيل", "Report")}</button>
-                      <button class="btn-sm ${u.status === "active" ? "btn-danger" : "btn-ok"}" data-act="toggleSuspend" data-id="${u.id}">${u.status === "active" ? ar("إيقاف", "Suspend") : ar("تفعيل", "Activate")}</button>
+                      ${u.status === "pending" ? `
+                        <button class="btn-ok btn-sm" data-act="approvePlan" data-id="${u.id}" data-val="week">${ar("موافقة أسبوع 50", "Approve 1 wk 50")}</button>
+                        <button class="btn-ok btn-sm" data-act="approvePlan" data-id="${u.id}" data-val="twoweeks">${ar("موافقة أسبوعين 80", "Approve 2 wk 80")}</button>
+                        <button class="btn-ok btn-sm" data-act="approvePlan" data-id="${u.id}" data-val="month">${ar("موافقة شهر 150", "Approve 1 mo 150")}</button>
+                        <button class="btn-danger btn-sm" data-act="rejectStudent" data-id="${u.id}">${ar("رفض", "Reject")}</button>
+                      ` : `<button class="btn-sm ${u.status === "active" ? "btn-danger" : "btn-ok"}" data-act="toggleSuspend" data-id="${u.id}">${u.status === "active" ? ar("إيقاف", "Suspend") : ar("تفعيل", "Activate")}</button>`}
                     </div>
                   </td>
                 </tr>`;
@@ -2295,6 +2349,8 @@ document.getElementById("shell").addEventListener("click", async e => {
   else if (act === "adminTab") { adminSubTab = val; renderApp(); }
   else if (act === "stuFilter") { stuFilter = val; renderApp(); }
   else if (act === "viewStudent") { openStudentReportModal(id); }
+  else if (act === "approvePlan") { approveStudent(id, val); }
+  else if (act === "rejectStudent") { rejectStudent(id); }
   else if (act === "toggleSuspend") {
     const u = DB.users.find(x => x.id === id);
     if (u) { u.status = u.status === "active" ? "suspended" : "active"; saveDB(); renderApp(); toast(ar("تم تحديث حالة الحساب ✓", "Account status updated ✓")); }
