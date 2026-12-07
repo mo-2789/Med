@@ -959,7 +959,7 @@ async function handleSupabaseUser(sUser) {
       avatar: isOwner ? "🛡️" : "🩺",
       role: isOwner ? "admin" : "student",
       provider: sUser.app_metadata?.provider === "google" ? "google" : "email",
-      status: "active",
+      status: isOwner ? "active" : "pending",
       createdAt: Date.now(),
       lastActive: Date.now()
     };
@@ -1189,7 +1189,7 @@ document.getElementById("authRoot").addEventListener("submit", async e => {
       toast(ar("تم إنشاء الحساب! تحقق من بريدك أو سجل الدخول.", "Account created!"));
       return;
     }
-    const newUser = { id: "u_" + rid(), name, email, password: pass, phone, avatar: "🩺", role: "student", provider: "email", status: "active", createdAt: Date.now(), lastActive: Date.now() };
+    const newUser = { id: "u_" + rid(), name, email, password: pass, phone, avatar: "🩺", role: "student", provider: "email", status: "pending", createdAt: Date.now(), lastActive: Date.now() };
     DB.users.push(newUser);
     ensureUserProgress(newUser.id);
     logActivity(newUser, "signup", ar("إنشاء حساب طالب جديد", "New student signup"));
@@ -1255,8 +1255,26 @@ function renderShellChrome() {
   `).join("");
 }
 
+function renderPendingScreen() {
+  const pg = document.getElementById("page");
+  pg.className = "fade-in";
+  pg.innerHTML = `
+    <div style="max-width:520px;margin:60px auto;padding:32px;text-align:center;border-radius:24px;background:var(--card,#fff);box-shadow:0 10px 40px rgba(0,0,0,.08)">
+      <div style="font-size:56px">⏳</div>
+      <h2 style="margin:12px 0 8px">${ar("حسابك قيد المراجعة", "Your account is under review")}</h2>
+      <p style="opacity:.8;line-height:1.8">${ar("شكراً لتسجيلك. هيتم تفعيل حسابك بعد تأكيد الدفع من الإدارة، وهتقدر تدخل المحتوى فوراً بعد الموافقة.", "Thanks for signing up. Your account will be activated after payment is confirmed by the admin.")}</p>
+      <button class="btn-soft btn-lg" data-act="logout" style="margin-top:16px">${ar("تسجيل الخروج", "Log out")}</button>
+    </div>`;
+}
+
 function renderApp(animate = false) {
   applyDocThemeLang();
+  const me = getCurrentUser();
+  if (me && !isAdmin() && me.status === "pending") {
+    renderShellChrome();
+    renderPendingScreen();
+    return;
+  }
   renderShellChrome();
   const pg = document.getElementById("page");
   pg.className = animate ? "fade-in" : "";
