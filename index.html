@@ -1149,6 +1149,29 @@ async function refreshFromCloud() {
   } catch (e) { console.error("REFRESH ERROR:", e); }
 }
 
+let statusWatchId = null;
+function startStatusWatch() {
+  if (!supaClient || statusWatchId) return;
+  statusWatchId = setInterval(async () => {
+    const me = getCurrentUser();
+    if (!me || isAdmin()) return;
+    try {
+      const { data: { user: sUser } } = await supaClient.auth.getUser();
+      if (!sUser) return;
+      const { data: row } = await supaClient.from("profiles").select("status,plan,unlocked_weeks").eq("id", sUser.id).maybeSingle();
+      if (!row) return;
+      const changed = row.status !== me.status || (row.plan || null) !== (me.plan || null) ||
+        JSON.stringify(row.unlocked_weeks || []) !== JSON.stringify(me.unlockedWeeks || []);
+      if (!changed) return;
+      me.status = row.status; me.plan = row.plan; me.unlockedWeeks = row.unlocked_weeks || [];
+      saveDB();
+      if (me.status === "suspended" && exam.active) exitExamSession();
+      if (exam.active && me.status !== "suspended") return;
+      renderApp();
+    } catch (e) { /* network hiccup: try again next tick */ }
+  }, 30000);
+}
+
 function renderRoot() {
   applyDocThemeLang();
   const user = getCurrentUser();
@@ -1163,6 +1186,7 @@ function renderRoot() {
       document.getElementById("shell").hidden = false;
       renderApp(true);
       refreshFromCloud();
+      startStatusWatch();
     }
   }
 }
@@ -1782,6 +1806,11 @@ function renderAdminSettings() {
         <button class="${locked ? "btn-ok" : "btn-danger"}" data-act="toggleLock">${locked ? ar("فتح المنصة للطلاب", "Unlock platform") : ar("قفل المنصة للطلاب", "Lock platform")}</button>
       </div>
       <div class="card">
+        <h3 style="margin:0 0 8px;font-size:16px">${ar("تصحيح الأسئلة للطلاب", "Question feedback for students")}</h3>
+        <p style="opacity:.8;font-size:13px;margin:0 0 12px">${DB.settings.examFeedback === "instant" ? ar("الحالي: الطالب يعرف الإجابة الصح والغلط في وقتها.", "Current: students see right/wrong immediately.") : ar("الحالي: الطالب يحل ويسلّم، والنتيجة بعد التسليم.", "Current: students answer, submit, then see results.")}</p>
+        <button class="btn-soft" data-act="toggleFeedback">${DB.settings.examFeedback === "instant" ? ar("غيّر لـ: التصحيح بعد التسليم", "Switch to: results after submit") : ar("غيّر لـ: التصحيح الفوري", "Switch to: instant feedback")}</button>
+      </div>
+      <div class="card">
         <h3 style="margin:0 0 12px;font-size:16px">${ar("إعدادات المنصة العامة", "Platform General Settings")}</h3>
         <label class="field-label">${ar("اسم المنصة", "Platform Name")}</label>
         <input data-bind="settings" data-field="name" value="${esc(DB.settings.name)}">
@@ -2065,7 +2094,8 @@ const exam = {
 function startExamSession({ title, scope, list, limitMin, meta }) {
   if (!list.length) return toast(ar("لا توجد أسئلة.", "No questions available."));
   Object.assign(exam, {
-    active: true, title, scope, mode: UI.mode, list, meta,
+    active: true, title, scope, meta, list,
+    mode: (!isAdmin() && DB.settings.examFeedback) ? (DB.settings.examFeedback === "instant" ? "tutor" : "exam") : UI.mode,
     idx: 0, ans: [], sk: [], fl: [], hd: [], struck: {}, ink: {},
     tool: null, limitSec: Math.max(60, Math.round((limitMin || list.length) * 60)),
     elapsedSec: 0, paused: false, finished: false, recorded: false, confirmEnd: false,
@@ -2436,6 +2466,7 @@ document.getElementById("shell").addEventListener("click", async e => {
   else if (act === "adminTab") { adminSubTab = val; renderApp(); }
   else if (act === "stuFilter") { stuFilter = val; renderApp(); }
   else if (act === "viewStudent") { openStudentReportModal(id); }
+  else if (act === "toggleFeedback") { DB.settings.examFeedback = DB.settings.examFeedback === "instant" ? "end" : "instant"; saveDB(); renderApp(); toast(ar("تم تغيير طريقة التصحيح ✓", "Feedback mode updated ✓")); }
   else if (act === "toggleLock") { DB.settings.platformLocked = !DB.settings.platformLocked; saveDB(); renderApp(); toast(DB.settings.platformLocked ? ar("تم قفل المنصة للطلاب", "Platform locked for students") : ar("تم فتح المنصة", "Platform unlocked")); }
   else if (act === "approvePlan") { approveStudent(id, val); }
   else if (act === "setWeeks") { setStudentWeeks(id); }
