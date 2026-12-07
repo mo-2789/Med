@@ -970,6 +970,21 @@ async function handleSupabaseUser(sUser) {
   currentUserId = u.id;
   localStorage.setItem(SESSION_KEY, u.id);
   saveDB();
+  // ensure a profile row exists in the cloud (never overwrites an existing status/plan)
+  if (supaClient) {
+    try {
+      await supaClient.from("profiles").upsert({
+        id: sUser.id,
+        name: u.name,
+        email: u.email,
+        avatar: u.avatar,
+        role: u.role,
+        provider: u.provider,
+        status: u.status,
+        last_active: new Date().toISOString()
+      }, { onConflict: "id", ignoreDuplicates: true });
+    } catch (e) { console.error("PROFILE UPSERT ERROR:", e); }
+  }
 }
 async function syncToSupabase() {
   if (!supaClient) return;
