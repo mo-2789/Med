@@ -1096,8 +1096,9 @@ async function setProfileCloud(id, fields) {
 async function approveStudent(id, plan) {
   const u = DB.users.find(x => x.id === id);
   if (!u) return;
-  if (!(await setProfileCloud(id, { status: "active", plan }))) return;
-  u.status = "active"; u.plan = plan;
+  const end = new Date(Date.now() + (PLAN_DAYS[plan] || 7) * 86400000).toISOString();
+  if (!(await setProfileCloud(id, { status: "active", plan, sub_ends_at: end }))) return;
+  u.status = "active"; u.plan = plan; u.subEndsAt = end;
   saveDB(); renderApp();
   toast(ar("تمت الموافقة على الطالب ✓", "Student approved ✓"));
 }
@@ -1115,6 +1116,23 @@ async function setStudentWeeks(id) {
   toast(ar("تم حفظ الأسابيع المفتوحة ✓", "Open weeks saved ✓"));
 }
 
+async function setStudentEnd(id) {
+  const u = DB.users.find(x => x.id === id);
+  if (!u) return;
+  const cur = u.subEndsAt ? new Date(u.subEndsAt).toISOString().slice(0, 10) : "";
+  const input = prompt(ar("تاريخ انتهاء الاشتراك (YYYY-MM-DD). اكتب 0 لإلغاء التاريخ:", "Subscription end date (YYYY-MM-DD). Enter 0 to clear:"), cur);
+  if (input === null) return;
+  let val = null;
+  if (input.trim() !== "0") {
+    const d = new Date(input.trim() + "T23:59:59");
+    if (isNaN(d.getTime())) { toast(ar("التاريخ غلط", "Invalid date")); return; }
+    val = d.toISOString();
+  }
+  if (!(await setProfileCloud(id, { sub_ends_at: val }))) return;
+  u.subEndsAt = val; saveDB(); renderApp();
+  toast(ar("تم حفظ تاريخ الانتهاء ✓", "End date saved ✓"));
+}
+
 async function rejectStudent(id) {
   const u = DB.users.find(x => x.id === id);
   if (!u) return;
@@ -1130,7 +1148,7 @@ async function refreshFromCloud() {
     if (!sUser) return;
     const { data: me } = await supaClient.from("profiles").select("*").eq("id", sUser.id).maybeSingle();
     const local = DB.users.find(x => x.id === sUser.id);
-    if (me && local) { local.status = me.status || local.status; local.plan = me.plan || local.plan; local.unlockedWeeks = me.unlocked_weeks || []; }
+    if (me && local) { local.status = me.status || local.status; local.plan = me.plan || local.plan; local.unlockedWeeks = me.unlocked_weeks || []; local.subEndsAt = me.sub_ends_at || null; }
     if (isAdmin()) {
       const { data: all } = await supaClient.from("profiles").select("*");
       (all || []).forEach(p => {
@@ -1138,10 +1156,10 @@ async function refreshFromCloud() {
         if (!u) {
           u = { id: p.id, name: p.name || p.email || "Student", email: p.email || "", password: "", phone: p.phone || "",
                 avatar: p.avatar || "🩺", role: p.role || "student", provider: p.provider || "email",
-                status: p.status || "pending", plan: p.plan || null, unlockedWeeks: p.unlocked_weeks || [], createdAt: Date.now(), lastActive: Date.now() };
+                status: p.status || "pending", plan: p.plan || null, unlockedWeeks: p.unlocked_weeks || [], subEndsAt: p.sub_ends_at || null, createdAt: Date.now(), lastActive: Date.now() };
           DB.users.push(u); ensureUserProgress(u.id);
         } else {
-          u.status = p.status || u.status; u.plan = p.plan || u.plan; u.name = p.name || u.name; u.unlockedWeeks = p.unlocked_weeks || [];
+          u.status = p.status || u.status; u.plan = p.plan || u.plan; u.name = p.name || u.name; u.unlockedWeeks = p.unlocked_weeks || []; u.subEndsAt = p.sub_ends_at || null;
         }
       });
     }
@@ -1158,15 +1176,18 @@ function startStatusWatch() {
     try {
       const { data: { user: sUser } } = await supaClient.auth.getUser();
       if (!sUser) return;
-      const { data: row } = await supaClient.from("profiles").select("status,plan,unlocked_weeks").eq("id", sUser.id).maybeSingle();
+      const { data: row } = await supaClient.from("profiles").select("status,plan,unlocked_weeks,sub_ends_at").eq("id", sUser.id).maybeSingle();
       if (!row) return;
+      const expiredNow = !!(row.sub_ends_at && new Date(row.sub_ends_at).getTime() < Date.now());
       const changed = row.status !== me.status || (row.plan || null) !== (me.plan || null) ||
+        (row.sub_ends_at || null) !== (me.subEndsAt || null) || expiredNow ||
         JSON.stringify(row.unlocked_weeks || []) !== JSON.stringify(me.unlockedWeeks || []);
       if (!changed) return;
-      me.status = row.status; me.plan = row.plan; me.unlockedWeeks = row.unlocked_weeks || [];
+      me.status = row.status; me.plan = row.plan; me.unlockedWeeks = row.unlocked_weeks || []; me.subEndsAt = row.sub_ends_at || null;
       saveDB();
-      if (me.status === "suspended" && exam.active) exitExamSession();
-      if (exam.active && me.status !== "suspended") return;
+      const blocked = me.status !== "active" || subExpired(me);
+      if (blocked && exam.active) exitExamSession();
+      if (exam.active && !blocked) return;
       renderApp();
     } catch (e) { /* network hiccup: try again next tick */ }
   }, 30000);
@@ -1382,6 +1403,73 @@ function renderBlockedScreen(titleAr, titleEn, bodyAr, bodyEn, icon) {
       <button class="btn-soft btn-lg" data-act="logout" style="margin-top:16px">${ar("تسجيل الخروج", "Log out")}</button>
     </div>`;
 }
+const PLAN_DAYS = { week: 7, twoweeks: 14, month: 30 };
+function subExpired(u) { return !!(u && u.subEndsAt && new Date(u.subEndsAt).getTime() < Date.now()); }
+function daysLeft(u) { return u.subEndsAt ? Math.ceil((new Date(u.subEndsAt).getTime() - Date.now()) / 86400000) : null; }
+function expiringStudents() {
+  return DB.users.filter(u => u.role === "student" && u.status === "active" && daysLeft(u) !== null && daysLeft(u) >= 0 && daysLeft(u) <= 3);
+}
+function statusLabel(st) {
+  return st === "active" ? ar("نشط", "Active") : st === "pending" ? ar("قيد المراجعة", "Pending") : ar("موقوف", "Suspended");
+}
+let mgrUid = null;
+function openStudentManager(id) { mgrUid = id; renderManager(); }
+function closeStudentManager() { mgrUid = null; const el = document.getElementById("stuMgr"); if (el) el.remove(); }
+async function toggleStudentStatus(id) {
+  const u = DB.users.find(x => x.id === id);
+  if (!u) return;
+  const next = u.status === "active" ? "suspended" : "active";
+  if (!(await setProfileCloud(id, { status: next }))) return;
+  u.status = next; saveDB(); renderApp();
+  toast(ar("تم تحديث حالة الحساب ✓", "Account status updated ✓"));
+}
+function renderManager() {
+  const u = DB.users.find(x => x.id === mgrUid);
+  if (!u) { closeStudentManager(); return; }
+  let el = document.getElementById("stuMgr");
+  if (!el) { el = document.createElement("div"); el.id = "stuMgr"; document.body.appendChild(el); el.addEventListener("click", onMgrClick); }
+  const weeksTxt = (u.unlockedWeeks || []).map(id => { const i = DB.weeks.findIndex(w => w.id === id); return i >= 0 ? i + 1 : null; }).filter(Boolean).join("، ") || "—";
+  const endTxt = u.subEndsAt ? `${new Date(u.subEndsAt).toLocaleDateString()} (${daysLeft(u)} ${ar("يوم", "days")})` : "—";
+  el.innerHTML = `
+    <div data-mgr="bg" style="position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:999;display:flex;align-items:center;justify-content:center;padding:16px">
+      <div style="background:var(--card,#fff);color:inherit;border-radius:20px;max-width:460px;width:100%;padding:20px;max-height:90vh;overflow:auto;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+        <div class="row between"><h3 style="margin:0">${esc(u.avatar)} ${esc(u.name)}</h3><button class="btn-ghost btn-sm" data-mgr="close">✕</button></div>
+        <p class="mu" style="margin:4px 0 12px;font-size:13px">${esc(u.email)} · ${statusLabel(u.status)}</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px;margin-bottom:14px">
+          <div class="card card-tight"><small class="mu">${ar("الباقة", "Plan")}</small><br><b>${u.plan ? planLabel(u.plan) : "—"}</b></div>
+          <div class="card card-tight"><small class="mu">${ar("ينتهي", "Ends")}</small><br><b>${endTxt}</b></div>
+          <div class="card card-tight" style="grid-column:span 2"><small class="mu">${ar("الأسابيع المفتوحة", "Open weeks")}</small><br><b>${weeksTxt}</b></div>
+        </div>
+        ${u.status === "pending" ? `
+          <h4 style="margin:0 0 8px;font-size:14px">${ar("موافقة واختيار الباقة", "Approve & choose plan")}</h4>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            ${["week", "twoweeks", "month"].map(p => `<button class="btn-ok btn-sm" data-mgr="approve" data-val="${p}">${planLabel(p)}</button>`).join("")}
+            <button class="btn-danger btn-sm" data-mgr="reject">${ar("رفض", "Reject")}</button>
+          </div>` : ""}
+        <h4 style="margin:14px 0 8px;font-size:14px">${ar("إجراءات", "Actions")}</h4>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button class="btn-soft btn-sm" data-mgr="weeks">${ar("الأسابيع المفتوحة", "Open weeks")}</button>
+          <button class="btn-soft btn-sm" data-mgr="end">${ar("تاريخ الانتهاء", "End date")}</button>
+          <button class="btn-soft btn-sm" data-mgr="report">${ar("التقرير", "Report")}</button>
+          ${u.status !== "pending" ? `<button class="btn-sm ${u.status === "active" ? "btn-danger" : "btn-ok"}" data-mgr="toggle">${u.status === "active" ? ar("إيقاف الحساب", "Suspend") : ar("تفعيل الحساب", "Activate")}</button>` : ""}
+        </div>
+      </div>
+    </div>`;
+}
+async function onMgrClick(e) {
+  const b = e.target.closest("[data-mgr]");
+  if (!b) return;
+  const act = b.dataset.mgr, id = mgrUid;
+  if (act === "bg") { if (e.target === b) closeStudentManager(); return; }
+  if (act === "close") return closeStudentManager();
+  if (act === "approve") { await approveStudent(id, b.dataset.val); return closeStudentManager(); }
+  if (act === "reject") { await rejectStudent(id); return closeStudentManager(); }
+  if (act === "weeks") { await setStudentWeeks(id); return renderManager(); }
+  if (act === "end") { await setStudentEnd(id); return renderManager(); }
+  if (act === "report") { closeStudentManager(); return openStudentReportModal(id); }
+  if (act === "toggle") { await toggleStudentStatus(id); return renderManager(); }
+}
+
 function myUnlockedWeeks() { const me = getCurrentUser(); return (me && me.unlockedWeeks) || []; }
 function canSeeWeek(w) { return isAdmin() || myUnlockedWeeks().includes(w.id); }
 
@@ -1420,6 +1508,11 @@ function renderApp(animate = false) {
   if (me && !isAdmin() && me.status === "pending") {
     renderShellChrome();
     renderPendingScreen();
+    return;
+  }
+  if (me && !isAdmin() && subExpired(me)) {
+    renderShellChrome();
+    renderBlockedScreen("اشتراكك انتهى", "Your subscription has ended", "خلص اشتراكك. كلم الإدارة عشان تجدد.", "Your subscription has ended. Contact the admin to renew.", "⌛");
     return;
   }
   if (me && !isAdmin() && me.status === "suspended") {
@@ -1507,8 +1600,23 @@ function viewAdmin() {
   const allHist = students.flatMap(u => ensureUserProgress(u.id).history);
   const avgScore = allHist.length ? Math.round(allHist.reduce((n, h) => n + h.score, 0) / allHist.length) : 0;
   const totalSolved = allHist.reduce((n, h) => n + h.total, 0);
+  const exp = expiringStudents();
+  const cntSt = st => students.filter(u => u.status === st).length;
+  const totStu = Math.max(1, students.length);
+  const barRow = (label, v, color) => `
+    <div class="bar-row">
+      <div class="bar-lbl">${label}</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.round((v / totStu) * 100)}%;background:${color}"></div></div>
+      <b style="min-width:28px;text-align:end">${v}</b>
+    </div>`;
+  const expBanner = exp.length ? `
+    <div class="card card-tight" style="border:1px solid var(--warn);margin-bottom:14px">
+      <b>⚠️ ${ar("اشتراكات هتنتهي خلال 3 أيام", "Subscriptions ending within 3 days")}:</b>
+      ${exp.map(u => `${esc(u.name)} (${daysLeft(u)} ${ar("يوم", "d")})`).join("، ")}
+    </div>` : "";
 
   return `
+    ${expBanner}
     <div class="sec-head" style="margin-bottom:16px">
       <div>
         <h1 class="page-title">${IC.admin} ${ar("لوحة تحكم الأدمن (المتحكم)", "Admin Control Panel")}</h1>
@@ -1524,6 +1632,13 @@ function viewAdmin() {
     </div>
 
     ${adminSubTab === "analytics" ? `
+      <div class="card" style="margin-bottom:14px">
+        <h3 style="margin:0 0 12px;font-size:16px">${ar("توزيع الطلاب", "Student distribution")}</h3>
+        ${barRow(ar("نشط", "Active"), cntSt("active"), "var(--ok)")}
+        ${barRow(ar("قيد المراجعة", "Pending"), cntSt("pending"), "var(--warn)")}
+        ${barRow(ar("موقوف", "Suspended"), cntSt("suspended"), "var(--no)")}
+        ${barRow(ar("ينتهي قريباً", "Expiring soon"), exp.length, "var(--warn)")}
+      </div>
       <div class="kpi-grid">
         <div class="kpi"><div class="kpi-top"><span>${ar("إجمالي الطلاب", "Total Students")}</span><span class="kpi-ico">${IC.users}</span></div><strong>${students.length}</strong><small>${students.filter(s => s.status === "active").length} ${ar("نشط", "active")}</small></div>
         <div class="kpi"><div class="kpi-top"><span>${ar("نشطين آخر 24 ساعة", "Active (24h)")}</span><span class="kpi-ico" style="background:var(--ok-bg);color:var(--ok)">${IC.activity}</span></div><strong>${active24h}</strong><small>${ar("دخول وتفاعل حديث", "recent activity")}</small></div>
@@ -1584,7 +1699,15 @@ function renderAdminStudents(students) {
     return norm(u.name).includes(q) || norm(u.email).includes(q) || norm(u.phone).includes(q);
   });
 
+  const allStu = DB.users.filter(u => u.role === "student");
+  const cnt = st => allStu.filter(u => u.status === st).length;
   return `
+    <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <span class="badge badge-warn">⏳ ${ar("قيد المراجعة", "Pending")}: ${cnt("pending")}</span>
+      <span class="badge badge-ok">✅ ${ar("نشط", "Active")}: ${cnt("active")}</span>
+      <span class="badge badge-no">⛔ ${ar("موقوف", "Suspended")}: ${cnt("suspended")}</span>
+      <span class="badge">👥 ${ar("الإجمالي", "Total")}: ${allStu.length}</span>
+    </div>
     <div class="card card-tight">
       <div class="row between mb-2">
         <div style="flex:1;min-width:220px;display:flex;align-items:center;gap:8px;background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:4px 12px">
@@ -1620,7 +1743,7 @@ function renderAdminStudents(students) {
                   <td>
                     <div class="row" style="gap:10px;flex-wrap:nowrap">
                       <div class="side-av" style="width:34px;height:34px;font-size:16px">${esc(u.avatar)}</div>
-                      <div><b style="display:block">${esc(u.name)} ${u.plan ? `<span class="badge badge-ok" style="margin-inline-start:6px">${planLabel(u.plan)}</span>` : ""}</b><small class="mu">${esc(u.email)}</small><br><small class="mu">${ar("أسابيع مفتوحة", "Open weeks")}: ${(u.unlockedWeeks || []).map(id => { const i = DB.weeks.findIndex(w => w.id === id); return i >= 0 ? i + 1 : ""; }).filter(Boolean).join("، ") || "—"}</small></div>
+                      <div><b style="display:block">${esc(u.name)} ${u.plan ? `<span class="badge badge-ok" style="margin-inline-start:6px">${planLabel(u.plan)}</span>` : ""}</b><small class="mu">${esc(u.email)}</small>${u.subEndsAt ? `<small class="mu"> · ${ar("ينتهي", "ends")} ${new Date(u.subEndsAt).toLocaleDateString()}</small>` : ""}<br><small class="mu">${ar("أسابيع مفتوحة", "Open weeks")}: ${(u.unlockedWeeks || []).map(id => { const i = DB.weeks.findIndex(w => w.id === id); return i >= 0 ? i + 1 : ""; }).filter(Boolean).join("، ") || "—"}</small></div>
                     </div>
                   </td>
                   <td><span class="badge">${u.provider === "google" ? "Google" : "Email"}</span></td>
@@ -1635,13 +1758,7 @@ function renderAdminStudents(students) {
                   <td>
                     <div class="row" style="gap:6px;flex-wrap:nowrap">
                       <button class="btn-soft btn-sm" data-act="viewStudent" data-id="${u.id}">${ar("التفاصيل", "Report")}</button>
-                      <button class="btn-soft btn-sm" data-act="setWeeks" data-id="${u.id}">${ar("الأسابيع", "Weeks")}</button>
-                      ${u.status === "pending" ? `
-                        <button class="btn-ok btn-sm" data-act="approvePlan" data-id="${u.id}" data-val="week">${ar("موافقة أسبوع 50", "Approve 1 wk 50")}</button>
-                        <button class="btn-ok btn-sm" data-act="approvePlan" data-id="${u.id}" data-val="twoweeks">${ar("موافقة أسبوعين 80", "Approve 2 wk 80")}</button>
-                        <button class="btn-ok btn-sm" data-act="approvePlan" data-id="${u.id}" data-val="month">${ar("موافقة شهر 150", "Approve 1 mo 150")}</button>
-                        <button class="btn-danger btn-sm" data-act="rejectStudent" data-id="${u.id}">${ar("رفض", "Reject")}</button>
-                      ` : `<button class="btn-sm ${u.status === "active" ? "btn-danger" : "btn-ok"}" data-act="toggleSuspend" data-id="${u.id}">${u.status === "active" ? ar("إيقاف", "Suspend") : ar("تفعيل", "Activate")}</button>`}
+                      <button class="btn-primary btn-sm" data-act="manage" data-id="${u.id}">${ar("إدارة", "Manage")}</button>
                     </div>
                   </td>
                 </tr>`;
@@ -2091,7 +2208,33 @@ const exam = {
   calcOpen: false, calcVal: "0"
 };
 
-function startExamSession({ title, scope, list, limitMin, meta }) {
+async function checkAccountBeforeExam() {
+  if (!supaClient) return true;
+  const me = getCurrentUser();
+  try {
+    const { data: { user: sUser } } = await supaClient.auth.getUser();
+    if (!sUser) return true;
+    const { data: row, error } = await supaClient.from("profiles").select("status,plan,unlocked_weeks,sub_ends_at").eq("id", sUser.id).maybeSingle();
+    if (error || !row) return true; // network hiccup: don't lock students out by accident
+    if (me) { me.status = row.status; me.plan = row.plan; me.unlockedWeeks = row.unlocked_weeks || []; saveDB(); }
+    const expired = row.sub_ends_at && new Date(row.sub_ends_at).getTime() < Date.now();
+    if (me) { me.subEndsAt = row.sub_ends_at || null; }
+    if (row.status !== "active" || expired) {
+      toast(ar("حسابك مش نشط حالياً، مش هتقدر تبدأ الامتحان. كلم الإدارة.", "Your account is not active. You cannot start the exam."));
+      renderApp();
+      return false;
+    }
+    return true;
+  } catch (e) { return true; }
+}
+async function startExamSession(opts) {
+  if (!isAdmin()) {
+    const ok = await checkAccountBeforeExam();
+    if (!ok) return;
+  }
+  return startExamSessionNow(opts);
+}
+function startExamSessionNow({ title, scope, list, limitMin, meta }) {
   if (!list.length) return toast(ar("لا توجد أسئلة.", "No questions available."));
   Object.assign(exam, {
     active: true, title, scope, meta, list,
@@ -2470,6 +2613,8 @@ document.getElementById("shell").addEventListener("click", async e => {
   else if (act === "toggleLock") { DB.settings.platformLocked = !DB.settings.platformLocked; saveDB(); renderApp(); toast(DB.settings.platformLocked ? ar("تم قفل المنصة للطلاب", "Platform locked for students") : ar("تم فتح المنصة", "Platform unlocked")); }
   else if (act === "approvePlan") { approveStudent(id, val); }
   else if (act === "setWeeks") { setStudentWeeks(id); }
+  else if (act === "setEnd") { setStudentEnd(id); }
+  else if (act === "manage") { openStudentManager(id); }
   else if (act === "rejectStudent") { rejectStudent(id); }
   else if (act === "toggleSuspend") {
     const u = DB.users.find(x => x.id === id);
