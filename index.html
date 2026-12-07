@@ -975,13 +975,16 @@ async function syncToSupabase() {
   if (!supaClient) return;
   try {
     if (isAdmin()) {
-      await supaClient.from("platform_content").upsert({ id: "main", settings: DB.settings, weeks: DB.weeks, updated_at: new Date().toISOString() });
+      const { error } = await supaClient.from("platform_content").upsert({ id: "main", settings: DB.settings, weeks: DB.weeks, updated_at: new Date().toISOString() });
+      if (error) { console.error("CLOUD SAVE ERROR:", error); alert("فشل الحفظ على السحابة:\n" + error.message + "\n" + (error.details || "") + "\n" + (error.hint || "")); return; }
+      toast("☁️ تم الحفظ على السحابة ✓");
     }
     const u = getCurrentUser();
     if (u) {
-      await supaClient.from("student_progress").upsert({ user_id: u.id, data: ensureUserProgress(u.id), updated_at: new Date().toISOString() });
+      const { error } = await supaClient.from("student_progress").upsert({ user_id: u.id, data: ensureUserProgress(u.id), updated_at: new Date().toISOString() });
+      if (error) console.error("PROGRESS SAVE ERROR:", error);
     }
-  } catch {}
+  } catch (e) { console.error("SYNC ERROR:", e); alert("خطأ في الحفظ: " + (e.message || e)); }
 }
 
 /* ==========================================================================
