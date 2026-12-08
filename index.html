@@ -4,11 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#070b16">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://zxqccmodfjcqgbqvvvdn.supabase.co wss://zxqccmodfjcqgbqvvvdn.supabase.co; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>MedStudy Pro · المنصة التعليمية الذكية</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.39.3/dist/umd/supabase.min.js"></script>
 <style>
 /* ==========================================================================
    MEDSTUDY PRO LMS — OBSIDIAN GLASS DARK & CRISP PORCELAIN LIGHT
@@ -600,6 +602,11 @@ const OTA_HTML_KEY = "medstudy_ota_html_v1";
 const OTA_PREV_KEY = "medstudy_ota_prev_html_v1";
 const OTA_META_KEY = "medstudy_ota_meta_v1";
 const APP_BASE_VERSION = "v1.0";
+/* SECURITY: OTA (running HTML stored in localStorage / DB) is a persistent code-injection vector.
+   Disabled by default. Deploy new versions by replacing the hosted file instead. */
+const ALLOW_OTA = false;
+if (window.top !== window.self) { try { document.documentElement.style.display = "none"; window.top.location = window.self.location; } catch (e) {} }
+if (!ALLOW_OTA) { try { localStorage.removeItem(OTA_HTML_KEY); localStorage.removeItem(OTA_PREV_KEY); localStorage.removeItem(OTA_META_KEY); } catch (e) {} }
 
 function bootOtaHtml(htmlStr) {
   const marker = '<script data-ota-marker="1">window.__MEDSTUDY_OTA_ACTIVE__=true;<\/script>';
@@ -614,7 +621,7 @@ function getOtaMeta() {
   catch { return null; }
 }
 
-if (!window.__MEDSTUDY_OTA_ACTIVE__ && !location.search.includes("safe=1")) {
+if (ALLOW_OTA && !window.__MEDSTUDY_OTA_ACTIVE__ && !location.search.includes("safe=1")) {
   try {
     const cachedOta = localStorage.getItem(OTA_HTML_KEY);
     if (cachedOta && cachedOta.length > 500 && cachedOta.includes("<html")) {
@@ -702,42 +709,6 @@ const LAB_VALUES = [
   ["TSH", "0.5–5.0 µU/mL"]
 ];
 
-const SUPABASE_SQL_SCHEMA = `-- MedStudy Pro LMS — PostgreSQL Schema for Supabase (No Firebase)
-create table if not exists public.platform_content (
-  id text primary key default 'main',
-  settings jsonb not null default '{}'::jsonb,
-  weeks jsonb not null default '[]'::jsonb,
-  updated_at timestamptz default now()
-);
-
-create table if not exists public.profiles (
-  id uuid primary key references auth.users(id) on delete cascade,
-  name text,
-  email text unique,
-  phone text,
-  avatar text default '🩺',
-  role text default 'student',
-  provider text default 'email',
-  status text default 'active',
-  last_active timestamptz default now(),
-  created_at timestamptz default now()
-);
-
-create table if not exists public.student_progress (
-  user_id uuid primary key references public.profiles(id) on delete cascade,
-  data jsonb not null default '{}'::jsonb,
-  updated_at timestamptz default now()
-);
-
-create table if not exists public.activity_logs (
-  id bigint generated always as identity primary key,
-  user_id uuid references public.profiles(id) on delete set null,
-  user_name text,
-  type text,
-  detail text,
-  created_at timestamptz default now()
-);`;
-
 const SAMPLE_LECTURES = [
   {
     id: "lec_virology", title: "Introduction to Virology", subject: "Microbiology", time: "الأحد 10:00 ص",
@@ -774,8 +745,9 @@ const SAMPLE_LECTURES = [
 /* ==========================================================================
    4. MULTI-USER DATABASE & SUPABASE CLOUD ADAPTER
    ========================================================================== */
-const DB_KEY = "medstudy_lms_db_v3";
-const SESSION_KEY = "medstudy_lms_session_v2";
+const DB_KEY = "medstudy_lms_db_v4";
+const LEGACY_DB_KEY = "medstudy_lms_db_v3";   // v3 stored passwords in plain text: purged
+const DEVICE_KEY = "medstudy_device_v1";
 
 const rid = () => Math.random().toString(36).slice(2, 10);
 const esc = s => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -819,67 +791,143 @@ let openWeeks = new Set(["wk_1"]);
 let searchQ = "";
 let stuSearch = "";
 let stuFilter = "all";
+let stuPage = 0;
 let confirmKey = null;
 let cx = { sel: {}, src: "all", count: 20, mins: 20 };
 
+/* ---------- helpers: sanitising (all data from the cloud is untrusted) ---------- */
+const capStr = (v, n) => String(v ?? "").slice(0, n);
+const sid = v => String(v ?? "").replace(/[^\w-]/g, "").slice(0, 64);
+const numIn = (v, d = 0, lo = -1e12, hi = 1e12) => { v = +v; return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
+function emptyProgress() { return { lec: {}, pr: {}, notes: {}, history: [] }; }
+function sanitizeProgress(p) {
+  const out = emptyProgress();
+  if (!p || typeof p !== "object") return out;
+  if (p.lec && typeof p.lec === "object") {
+    for (const [id, l] of Object.entries(p.lec).slice(0, 5000)) {
+      const k = sid(id);
+      if (!k || !l || typeof l !== "object") continue;
+      const o = { it: {}, best: l.best == null ? null : numIn(l.best, 0, 0, 100), attempts: numIn(l.attempts, 0, 0, 1e6), m: {}, h: {} };
+      if (l.it && typeof l.it === "object") IT_KEYS.forEach(key => { const v = +l.it[key]; if (v === 1 || v === 2) o.it[key] = v; });
+      if (l.m && typeof l.m === "object") for (const [qi, v] of Object.entries(l.m).slice(0, 5000)) { if (/^\d{1,5}$/.test(qi) && v && typeof v === "object") o.m[qi] = { b: numIn(v.b, 0, 0, 5), d: numIn(v.d, 0) }; }
+      if (l.h && typeof l.h === "object") for (const qi of Object.keys(l.h).slice(0, 5000)) if (/^\d{1,5}$/.test(qi)) o.h[qi] = 1;
+      out.lec[k] = o;
+    }
+  }
+  if (p.pr && typeof p.pr === "object") for (const [id, v] of Object.entries(p.pr).slice(0, 2000)) { const k = sid(id); if (k && v) out.pr[k] = 1; }
+  if (p.notes && typeof p.notes === "object") for (const [id, v] of Object.entries(p.notes).slice(0, 3000)) { const k = sid(id); if (k && typeof v === "string" && v) out.notes[k] = v.slice(0, 2000); }
+  if (Array.isArray(p.history)) out.history = p.history.slice(0, 400).map(h => { h = h && typeof h === "object" ? h : {}; return {
+    id: sid(h.id), title: capStr(h.title, 200), mode: h.mode === "exam" ? "exam" : "tutor", score: numIn(h.score, 0, 0, 100),
+    correct: numIn(h.correct, 0, 0, 1e5), total: numIn(h.total, 0, 0, 1e5), durationSec: numIn(h.durationSec, 0, 0, 1e7), ts: numIn(h.ts, 0) }; });
+  return out;
+}
+function sanitizeQ(x) {
+  x = Array.isArray(x) ? x : [];
+  const opts = Array.isArray(x[1]) ? x[1].slice(0, 5).map(o => capStr(o, 600)) : [];
+  let ans = +x[2]; if (!(ans >= 0 && ans < opts.length)) ans = 0;
+  return [capStr(x[0], 3000), opts, ans, capStr(x[3], 4000), capStr(x[4], 2000)];
+}
+function sanitizeLec(l) {
+  l = l && typeof l === "object" ? l : {};
+  return { id: sid(l.id) || ("lec_" + rid()), title: capStr(l.title, 200), subject: capStr(l.subject, 100), time: capStr(l.time, 100),
+    q: (Array.isArray(l.q) ? l.q : []).slice(0, 2000).filter(Array.isArray).map(sanitizeQ) };
+}
+function sanitizeWeeks(ws) {
+  if (!Array.isArray(ws)) return [];
+  return ws.slice(0, 200).map(w => { w = w && typeof w === "object" ? w : {};
+    return { id: sid(w.id) || ("wk_" + rid()),
+      lec: (Array.isArray(w.lec) ? w.lec : []).slice(0, 2000).map(sanitizeLec),
+      pr: (Array.isArray(w.pr) ? w.pr : []).slice(0, 500).map(p => { p = p && typeof p === "object" ? p : {}; return { id: sid(p.id) || ("pr_" + rid()), title: capStr(p.title, 200), subject: capStr(p.subject, 100), time: capStr(p.time, 100) }; }) };
+  });
+}
+function pickSettings(o) {
+  const r = {};
+  if (!o || typeof o !== "object") return r;
+  if (typeof o.name === "string") r.name = o.name.slice(0, 60);
+  if (typeof o.subtitle === "string") r.subtitle = o.subtitle.slice(0, 140);
+  if (typeof o.allowSignup === "boolean") r.allowSignup = o.allowSignup;
+  if (typeof o.platformLocked === "boolean") r.platformLocked = o.platformLocked;
+  if (typeof o.singleDevice === "boolean") r.singleDevice = o.singleDevice;
+  if (o.examFeedback === "instant" || o.examFeedback === "end") r.examFeedback = o.examFeedback;
+  if (typeof o.adminEmail === "string") r.adminEmail = o.adminEmail.slice(0, 254);
+  if (Array.isArray(o.weekIds)) r.weekIds = o.weekIds.slice(0, 200).map(sid).filter(Boolean);
+  return r;
+}
+function profileToUser(p) {
+  return { id: sid(p.id), name: capStr(p.name || p.email || "Student", 120), email: capStr(p.email, 254), phone: capStr(p.phone, 40),
+    avatar: capStr(p.avatar || "🩺", 16), role: p.role === "admin" ? "admin" : "student", provider: p.provider === "google" ? "google" : "email",
+    status: ["active", "pending", "suspended"].includes(p.status) ? p.status : "pending", plan: PLAN_DAYS[p.plan] ? p.plan : null,
+    unlockedWeeks: Array.isArray(p.unlocked_weeks) ? p.unlocked_weeks.slice(0, 500).map(sid) : [], subEndsAt: p.sub_ends_at || null,
+    createdAt: Date.parse(p.created_at) || Date.now(), lastActive: Date.parse(p.last_active) || 0 };
+}
+
+/* ---------- state ---------- */
+let serverRole = null;            // set ONLY from the server-side profile row; never from localStorage
+let adminStats = {}, lecAvgs = {};
+let contentMode = "legacy";       // legacy (single JSON row) | split (one row per week, gated by RLS)
+let _revision = 0, _lecCache = null, _lecCacheRev = -1, _lecCacheW = null;
+let _flushT = null, _syncing = false, _syncAgain = false, _progressReady = false;
+let _lastProgJson = null, _lastProfJson = null, _lastSettingsJson = null, _lastLegacyJson = null, _lastWeekJson = {}, _lastActiveTs = 0, _searchT = null;
+
 function createSeedDatabase() {
-  const now = Date.now();
-  const hr = 3600000;
   return {
-    settings: {
-      name: "MedStudy Pro",
-      subtitle: "منصة المذاكرة والامتحانات الطبية الذكية",
-      allowSignup: true,
-      adminEmail: "mohamedihab722@gmail.com"
-    },
-    weeks: [
-      {
-        id: "wk_1",
-        lec: SAMPLE_LECTURES.map(l => ({ ...l })),
-        pr: [
-          { id: "pr_1", title: "Viral Cytopathic Effects (Lab Slide)", subject: "Microbiology", time: "الأربعاء 2:00 م" },
-          { id: "pr_2", title: "Knee & Shoulder Joint Specimens", subject: "Anatomy", time: "الخميس 11:00 ص" }
-        ]
-      }
-    ],
-    users: [
-      { id: "u_admin", name: "د. محمد إيهاب (صاحب المنصة)", email: "mohamedihab722@gmail.com", password: "_ndyQHhzoh5P7Y3BvYJMGdbt", phone: "ADMIN-01", avatar: "🛡️", role: "admin", provider: "google", status: "active", createdAt: now, lastActive: now }
-    ],
-    progress: {
-      u_admin: { lec: {}, pr: {}, notes: {}, history: [] }
-    },
-    logs: []
+    settings: { name: "MedStudy Pro", subtitle: "منصة المذاكرة والامتحانات الطبية الذكية", allowSignup: true, singleDevice: true },
+    weeks: [{ id: "wk_1", lec: SAMPLE_LECTURES.map(l => ({ ...l })), pr: [
+      { id: "pr_1", title: "Viral Cytopathic Effects (Lab Slide)", subject: "Microbiology", time: "الأربعاء 2:00 م" },
+      { id: "pr_2", title: "Knee & Shoulder Joint Specimens", subject: "Anatomy", time: "الخميس 11:00 ص" }] }],
+    users: [], progress: {}, logs: []
   };
 }
 
 function loadDB() {
+  DB = createSeedDatabase();
   try {
-    const raw = localStorage.getItem(DB_KEY);
-    DB = raw ? JSON.parse(raw) : createSeedDatabase();
-  } catch { DB = createSeedDatabase(); }
-  try {
-    const uiRaw = localStorage.getItem("medstudy_ui_v2");
-    if (uiRaw) UI = Object.assign(UI, JSON.parse(uiRaw));
+    const raw = localStorage.getItem(DB_KEY) || localStorage.getItem(LEGACY_DB_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p && typeof p === "object") {
+        if (p.settings && typeof p.settings === "object") Object.assign(DB.settings, pickSettings(p.settings));
+        if (p.progress && typeof p.progress === "object") Object.keys(p.progress).slice(0, 5).forEach(k => { DB.progress[sid(k)] = p.progress[k]; });
+      }
+    }
   } catch {}
-  currentUserId = localStorage.getItem(SESSION_KEY) || null;
-  if (currentUserId && !DB.users.find(u => u.id === currentUserId)) currentUserId = null;
+  try {   // v3 held plain-text passwords: carry over only progress+settings, then delete it immediately
+    if (localStorage.getItem(LEGACY_DB_KEY)) {
+      if (!localStorage.getItem(DB_KEY)) { try { localStorage.setItem(DB_KEY, JSON.stringify({ settings: DB.settings, progress: DB.progress })); } catch {} }
+      localStorage.removeItem(LEGACY_DB_KEY);
+    }
+  } catch {}
+  try { const uiRaw = localStorage.getItem("medstudy_ui_v2"); if (uiRaw) { const u = JSON.parse(uiRaw); if (u.lang === "ar" || u.lang === "en") UI.lang = u.lang; if (u.theme === "dark" || u.theme === "light") UI.theme = u.theme; if (u.mode === "tutor" || u.mode === "exam") UI.mode = u.mode; } } catch {}
+  try { localStorage.removeItem(SUPABASE_CONFIG_KEY); localStorage.removeItem("medstudy_lms_session_v2"); } catch {}
+  currentUserId = null;
 }
 
+function persistLocal() {
+  try { localStorage.setItem("medstudy_ui_v2", JSON.stringify(UI)); } catch {}
+  if (!currentUserId) return;
+  try {
+    const prog = {}; if (DB.progress[currentUserId]) prog[currentUserId] = DB.progress[currentUserId];
+    localStorage.setItem(DB_KEY, JSON.stringify({ settings: DB.settings, progress: prog }));
+    localStorage.removeItem(LEGACY_DB_KEY);     // v3 held plain-text passwords
+  } catch {}
+}
+/* debounced: typing in a note / admin field no longer triggers a cloud write per key */
 function saveDB() {
-  try {
-    localStorage.setItem(DB_KEY, JSON.stringify(DB));
-    localStorage.setItem("medstudy_ui_v2", JSON.stringify(UI));
-  } catch {}
-  if (cloudMode === "supabase" && supaClient) syncToSupabase();
+  _revision++;
+  clearTimeout(_flushT);
+  _flushT = setTimeout(flushNow, 1500);
+}
+function flushNow() {
+  clearTimeout(_flushT); _flushT = null;
+  persistLocal();
+  if (cloudMode === "supabase" && supaClient && serverRole) syncToSupabase();
 }
 
-function getCurrentUser() {
-  return DB.users.find(u => u.id === currentUserId) || null;
-}
-function isAdmin() { return getCurrentUser()?.role === "admin"; }
+function getCurrentUser() { return DB.users.find(u => u.id === currentUserId) || null; }
+function isAdmin() { return serverRole === "admin" && !!currentUserId; }
 
 function ensureUserProgress(uid) {
-  if (!DB.progress[uid]) DB.progress[uid] = { lec: {}, pr: {}, notes: {}, history: [] };
+  if (!DB.progress[uid]) DB.progress[uid] = emptyProgress();
   return DB.progress[uid];
 }
 function getLecProg(uid, lecId) {
@@ -887,135 +935,189 @@ function getLecProg(uid, lecId) {
   if (!p.lec[lecId]) p.lec[lecId] = { it: {}, best: null, attempts: 0, m: {}, h: {} };
   return p.lec[lecId];
 }
+const CLOUD_LOG_TYPES = new Set(["signup", "login", "quiz"]);
 function logActivity(user, type, detail) {
   if (!user) return;
   user.lastActive = Date.now();
   DB.logs.unshift({ id: rid(), userId: user.id, userName: user.name, type, detail, ts: Date.now() });
   if (DB.logs.length > 80) DB.logs.length = 80;
   saveDB();
+  if (supaClient && serverRole && CLOUD_LOG_TYPES.has(type) && user.id === currentUserId)
+    supaClient.from("activity_logs").insert({ user_id: user.id, user_name: capStr(user.name, 120), type, detail: capStr(detail, 300) }).then(() => {}, () => {});
 }
 
-/* Supabase Cloud Sync */
-function getSupaConfig() {
-  try { return JSON.parse(localStorage.getItem(SUPABASE_CONFIG_KEY) || "null") || (DEFAULT_SUPABASE.url ? DEFAULT_SUPABASE : null); }
-  catch { return null; }
-}
-async function initSupabase() {
-  const cfg = getSupaConfig();
-  if (!cfg || !cfg.url || !cfg.anonKey || !window.supabase) { cloudMode = "local"; return; }
+function myDevice() {
   try {
-    supaClient = window.supabase.createClient(cfg.url, cfg.anonKey);
+    let t = localStorage.getItem(DEVICE_KEY);
+    if (!t || !/^[\w-]{16,64}$/.test(t)) { t = ((crypto.randomUUID && crypto.randomUUID()) || (rid() + rid() + rid() + rid())).replace(/[^\w-]/g, ""); localStorage.setItem(DEVICE_KEY, t); }
+    return t;
+  } catch { return "nodevice-" + rid(); }
+}
+
+/* ---------- Supabase ---------- */
+async function initSupabase() {
+  cloudMode = "local";
+  if (!window.supabase) return;
+  try {
+    supaClient = window.supabase.createClient(DEFAULT_SUPABASE.url, DEFAULT_SUPABASE.anonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
     cloudMode = "supabase";
-    try {
-      const { data: mainRow } = await supaClient.from("platform_content").select("settings,weeks").eq("id", "main").maybeSingle();
-      if (mainRow && mainRow.weeks) {
-        DB.weeks = mainRow.weeks;
-        DB.settings = Object.assign({}, DB.settings, mainRow.settings || {});
-        saveDB();
-      }
-    } catch (e) { console.error("MAIN LOAD ERROR:", e); }
-    // Check for cloud-pushed platform update (safe: never touches student accounts/data)
-    if (!location.search.includes("safe=1")) {
-      try {
-        const { data: otaRow } = await supaClient.from("platform_content").select("settings").eq("id", "ota_release").maybeSingle();
-        const remote = otaRow?.settings;
-        if (remote && remote.version) {
-          const localMeta = getOtaMeta();
-          if (remote.version === "original") {
-            if (localStorage.getItem(OTA_HTML_KEY)) {
-              localStorage.removeItem(OTA_HTML_KEY);
-              localStorage.removeItem(OTA_META_KEY);
-              location.reload();
-              return;
-            }
-          } else if (remote.html && remote.html.length > 500 && remote.version !== localMeta?.version) {
-            localStorage.setItem(OTA_HTML_KEY, remote.html);
-            localStorage.setItem(OTA_META_KEY, JSON.stringify({
-              version: remote.version,
-              fileName: remote.fileName || "index.html",
-              updatedAt: remote.updatedAt || Date.now(),
-              source: "supabase"
-            }));
-            location.reload();
-            return;
-          }
-        }
-      } catch {}
-    }
     const { data: { session } } = await supaClient.auth.getSession();
-    if (session?.user) {
-      await handleSupabaseUser(session.user);
-    }
-    supaClient.auth.onAuthStateChange(async (_event, session) => {
-      if (session?.user) {
-        await handleSupabaseUser(session.user);
-        renderRoot();
-      }
+    if (session?.user) await handleSupabaseUser(session.user, false);
+    supaClient.auth.onAuthStateChange((event, sess) => {
+      // never await supabase calls inside this callback (deadlock): defer
+      setTimeout(async () => {
+        if (event === "SIGNED_OUT") { if (currentUserId) { resetSessionState(); renderRoot(); } return; }
+        if (event === "SIGNED_IN" && sess?.user && sess.user.id !== currentUserId) { await handleSupabaseUser(sess.user, true); renderRoot(); }
+      }, 0);
     });
   } catch { cloudMode = "local"; }
 }
-async function handleSupabaseUser(sUser) {
-  let u = DB.users.find(x => x.email.toLowerCase() === (sUser.email || "").toLowerCase());
-  if (!u) {
-    const isOwner = (sUser.email || "").toLowerCase() === (DB.settings.adminEmail || "").toLowerCase();
-    u = {
-      id: sUser.id,
-      name: sUser.user_metadata?.full_name || sUser.email?.split("@")[0] || "Student",
-      email: sUser.email || "",
-      password: "",
-      phone: "",
-      avatar: isOwner ? "🛡️" : "🩺",
-      role: isOwner ? "admin" : "student",
-      provider: sUser.app_metadata?.provider === "google" ? "google" : "email",
-      status: isOwner ? "active" : "pending",
-      createdAt: Date.now(),
-      lastActive: Date.now()
-    };
-    DB.users.push(u);
-    ensureUserProgress(u.id);
-    logActivity(u, "signup", ar("تسجيل دخول جديد عبر Supabase", "New Supabase account"));
-  }
-  currentUserId = u.id;
-  localStorage.setItem(SESSION_KEY, u.id);
-  saveDB();
-  // ensure a profile row exists in the cloud (never overwrites an existing status/plan)
-  if (supaClient) {
+
+async function handleSupabaseUser(sUser, fresh) {
+  let me = null, created = false;
+  try { const r = await supaClient.from("profiles").select("*").eq("id", sUser.id).maybeSingle(); me = r.data; } catch {}
+  if (!me) {
+    const meta = sUser.user_metadata || {};
+    const row = { id: sUser.id, name: capStr(meta.full_name || meta.name || (sUser.email || "").split("@")[0] || "Student", 80), email: capStr(sUser.email, 254),
+      phone: capStr(meta.phone, 30), avatar: "🩺", provider: sUser.app_metadata?.provider === "google" ? "google" : "email" };
     try {
-      await supaClient.from("profiles").upsert({
-        id: sUser.id,
-        name: u.name,
-        email: u.email,
-        avatar: u.avatar,
-        role: u.role,
-        provider: u.provider,
-        status: u.status,
-        last_active: new Date().toISOString()
-      }, { onConflict: "id", ignoreDuplicates: true });
-    } catch (e) { console.error("PROFILE UPSERT ERROR:", e); }
+      await supaClient.from("profiles").upsert(row, { onConflict: "id", ignoreDuplicates: true });   // the DB forces role=student / status=pending
+      const r = await supaClient.from("profiles").select("*").eq("id", sUser.id).maybeSingle(); me = r.data; created = !!me;
+    } catch {}
   }
+  if (!me) { toast(ar("تعذر تحميل حسابك. حاول مرة أخرى.", "Could not load your account.")); try { await supaClient.auth.signOut(); } catch {} return; }
+  serverRole = me.role === "admin" ? "admin" : "student";
+  const u = profileToUser(me);
+  DB.users = [u]; currentUserId = u.id;
+  _lastProfJson = JSON.stringify([u.name, u.phone, u.avatar]);
+  await loadMyProgress(u.id);
+  if (isAdmin() || (u.status === "active" && !subExpired(u))) await loadContent();
+  if (!isAdmin() && me.device_token !== myDevice()) { try { await supaClient.from("profiles").update({ device_token: myDevice() }).eq("id", u.id); } catch {} }
+  if (created) logActivity(u, "signup", ar("تسجيل حساب جديد", "New account"));
+  else if (fresh) logActivity(u, "login", ar("تسجيل دخول", "Sign in"));
 }
-async function syncToSupabase() {
-  if (!supaClient) return;
+
+async function loadMyProgress(uid) {
+  _progressReady = false;
+  const local = DB.progress[uid] ? sanitizeProgress(DB.progress[uid]) : null;
   try {
-    if (isAdmin()) {
-      const { error } = await supaClient.from("platform_content").upsert({ id: "main", settings: DB.settings, weeks: DB.weeks, updated_at: new Date().toISOString() });
-      if (error) { console.error("CLOUD SAVE ERROR:", error); alert("فشل الحفظ على السحابة:\n" + error.message + "\n" + (error.details || "") + "\n" + (error.hint || "")); return; }
-      toast("☁️ تم الحفظ على السحابة ✓");
+    const { data, error } = await supaClient.from("student_progress").select("data").eq("user_id", uid).maybeSingle();
+    if (error) throw error;
+    const cloud = data && data.data ? sanitizeProgress(data.data) : null;
+    const pick = (cloud && (!local || cloud.history.length >= local.history.length)) ? cloud : (local || emptyProgress());
+    DB.progress = { [uid]: pick };
+    _lastProgJson = cloud ? JSON.stringify(cloud) : null;
+    _progressReady = true;
+    if (pick !== cloud) saveDB();            // local device had more: push it up
+  } catch { DB.progress = { [uid]: local || emptyProgress() }; /* not ready: nothing is uploaded, so cloud data can't be overwritten with blanks */ }
+}
+
+async function loadContent() {
+  try {
+    const mainR = await supaClient.from("platform_content").select("settings,weeks").eq("id", "main").maybeSingle();
+    const main = mainR.data;
+    if (main && main.settings) Object.assign(DB.settings, pickSettings(main.settings));
+    const cw = await supaClient.from("content_weeks").select("id,position,data").order("position", { ascending: true }).range(0, 1999);
+    if (cw.error) {                                   // table not created yet -> legacy single-row mode
+      contentMode = "legacy";
+      if (main && Array.isArray(main.weeks) && main.weeks.length) DB.weeks = sanitizeWeeks(main.weeks);
+      _lastLegacyJson = JSON.stringify([DB.settings, DB.weeks]);
+      return;
     }
+    contentMode = "split";
+    const rows = cw.data || [], byId = {};
+    rows.forEach(r => { byId[r.id] = r; });
+    const mk = r => sanitizeWeeks([Object.assign({}, r.data, { id: r.id })])[0];
+    const ids = Array.isArray(DB.settings.weekIds) ? DB.settings.weekIds : null;
+    _lastWeekJson = {};
+    if (ids) {
+      DB.weeks = ids.map(id => byId[id] ? mk(byId[id]) : { id, lec: [], pr: [], locked: true });
+      DB.weeks.forEach((w, i) => { if (!w.locked) _lastWeekJson[w.id] = JSON.stringify(w) + "|" + i; });
+      _lastSettingsJson = JSON.stringify(DB.settings);
+    } else if (isAdmin()) {                           // first admin load after the split tables exist: migrate once
+      DB.weeks = rows.length ? rows.map(mk) : sanitizeWeeks(main && main.weeks);
+      if (!DB.weeks.length) DB.weeks = [{ id: "wk_" + rid(), lec: [], pr: [] }];
+      _lastSettingsJson = null; saveDB();
+    } else {
+      DB.weeks = sanitizeWeeks(main && main.weeks);   // admin has not migrated yet
+    }
+  } catch (e) { /* keep whatever is in memory */ }
+}
+
+async function syncContent() {
+  const fail = () => toast(ar("فشل الحفظ على السحابة. حاول مرة أخرى.", "Cloud save failed. Try again."));
+  const now = new Date().toISOString();
+  if (contentMode === "legacy") {
+    const j = JSON.stringify([DB.settings, DB.weeks]);
+    if (j === _lastLegacyJson) return;
+    const { error } = await supaClient.from("platform_content").upsert({ id: "main", settings: DB.settings, weeks: DB.weeks, updated_at: now });
+    if (error) return fail();
+    _lastLegacyJson = j; toast(ar("☁️ تم الحفظ على السحابة ✓", "☁️ Saved ✓")); return;
+  }
+  DB.settings.weekIds = DB.weeks.map(w => w.id);
+  const changed = [], cur = {};
+  DB.weeks.forEach((w, i) => { if (w.locked) return; const j = JSON.stringify(w) + "|" + i; cur[w.id] = j; if (_lastWeekJson[w.id] !== j) changed.push({ id: w.id, position: i, data: w, updated_at: now }); });
+  let did = false;
+  for (let i = 0; i < changed.length; i += 4) {
+    const chunk = changed.slice(i, i + 4);
+    const { error } = await supaClient.from("content_weeks").upsert(chunk);
+    if (error) return fail();
+    chunk.forEach(c => { _lastWeekJson[c.id] = cur[c.id]; }); did = true;
+  }
+  const removed = Object.keys(_lastWeekJson).filter(id => !(id in cur));
+  if (removed.length) {
+    const { error } = await supaClient.from("content_weeks").delete().in("id", removed);
+    if (error) return fail();
+    removed.forEach(id => delete _lastWeekJson[id]); did = true;
+  }
+  const sj = JSON.stringify(DB.settings);
+  if (sj !== _lastSettingsJson) {
+    const { error } = await supaClient.from("platform_content").upsert({ id: "main", settings: DB.settings, weeks: [], updated_at: now });
+    if (error) return fail();
+    _lastSettingsJson = sj; did = true;
+  }
+  if (did) toast(ar("☁️ تم الحفظ على السحابة ✓", "☁️ Saved ✓"));
+}
+
+async function syncToSupabase() {
+  if (!supaClient || !serverRole) return;
+  if (_syncing) { _syncAgain = true; return; }
+  _syncing = true;
+  try {
+    if (isAdmin()) await syncContent();
     const u = getCurrentUser();
     if (u) {
-      const { error } = await supaClient.from("student_progress").upsert({ user_id: u.id, data: ensureUserProgress(u.id), updated_at: new Date().toISOString() });
-      if (error) console.error("PROGRESS SAVE ERROR:", error);
+      if (!_progressReady) await loadMyProgress(u.id);
+      if (_progressReady) {
+        const prog = ensureUserProgress(u.id);
+        if (prog.history.length > 400) prog.history.length = 400;
+        const pj = JSON.stringify(prog);
+        if (pj !== _lastProgJson) {
+          const { error } = await supaClient.from("student_progress").upsert({ user_id: u.id, data: prog, updated_at: new Date().toISOString() });
+          if (!error) _lastProgJson = pj; else console.error("progress save failed");
+        }
+      }
+      const pf = JSON.stringify([u.name, u.phone, u.avatar]);
+      if (pf !== _lastProfJson) {
+        const { error } = await supaClient.from("profiles").update({ name: capStr(u.name, 80), phone: capStr(u.phone, 30), avatar: capStr(u.avatar, 16) }).eq("id", u.id);
+        if (!error) _lastProfJson = pf;
+      }
+      const t = Date.now();
+      if (t - _lastActiveTs > 300000) { _lastActiveTs = t; await supaClient.from("profiles").update({ last_active: new Date().toISOString() }).eq("id", u.id); }
     }
-  } catch (e) { console.error("SYNC ERROR:", e); alert("خطأ في الحفظ: " + (e.message || e)); }
+  } catch (e) { console.error("sync error"); }
+  finally { _syncing = false; if (_syncAgain) { _syncAgain = false; syncToSupabase(); } }
 }
 
 /* ==========================================================================
    5. ANALYTICS & HELPERS
    ========================================================================== */
 function allLectures() {
+  if (_lecCache && _lecCacheRev === _revision && _lecCacheW === DB.weeks) return _lecCache;
   const out = [];
   DB.weeks.forEach((w, wi) => w.lec.forEach((l, li) => out.push({ l, w, wi, li })));
+  out._totalQ = out.reduce((n, x) => n + x.l.q.length, 0);
+  _lecCache = out; _lecCacheRev = _revision; _lecCacheW = DB.weeks;
   return out;
 }
 function findLecture(id) {
@@ -1037,7 +1139,13 @@ function userTrackerPct(uid, lecs = allLectures().map(x => x.l)) {
 }
 function userStats(uid) {
   const all = allLectures();
-  const totalQ = all.reduce((n, x) => n + x.l.q.length, 0);
+  const totalQ = all._totalQ;
+  if (uid !== currentUserId && !DB.progress[uid]) {
+    const s = adminStats[uid];
+    if (!s) return { totalLec: all.length, totalQ, avgMastery: 0, mistakes: 0, track: 0, attempts: 0 };
+    return { totalLec: all.length, totalQ, avgMastery: Math.round(s.avg_best || 0), mistakes: s.mistakes || 0,
+      track: all.length ? Math.min(100, Math.round((s.tracked || 0) / (all.length * 5) * 100)) : 0, attempts: s.attempts || 0 };
+  }
   const p = ensureUserProgress(uid);
   const scores = all.map(x => getLecProg(uid, x.l.id).best).filter(v => v != null);
   const avgMastery = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0;
@@ -1054,19 +1162,22 @@ function shuffle(a) {
   return arr;
 }
 function parseQuizJSON(txt) {
+  if (String(txt).length > 3000000) throw new Error(ar("الملف كبير جداً.", "Input too large."));
   const cleaned = txt.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   const d = JSON.parse(cleaned);
   const arr = Array.isArray(d) ? d : d.questions;
   if (!Array.isArray(arr) || !arr.length) throw new Error(ar("مفيش مصفوفة أسئلة صالحة.", "No valid questions array found."));
+  if (arr.length > 1000) throw new Error(ar("الحد الأقصى 1000 سؤال في المرة.", "Max 1000 questions per import."));
   const out = arr.map((x, idx) => {
+    x = x && typeof x === "object" ? x : {};
     const opts = x.options || x.o;
     const ans = typeof x.answer === "number" ? x.answer : LETTERS.indexOf(String(x.answer || "").trim().toUpperCase()[0]);
     if (!x.q || !Array.isArray(opts) || opts.length < 2 || opts.length > 5 || ans < 0 || ans >= opts.length) {
       throw new Error(`Q${idx + 1}: ` + ar("صيغة السؤال غير مكتملة.", "Invalid question format."));
     }
-    return [x.q, opts, ans, x.explanation || x.e || "", x.tip || x.t || ""];
+    return sanitizeQ([x.q, opts, ans, x.explanation || x.e || "", x.tip || x.t || ""]);
   });
-  return { title: d.title || "", questions: out };
+  return { title: capStr(d.title, 200), questions: out };
 }
 
 let toastTimer = null;
@@ -1090,7 +1201,7 @@ function applyDocThemeLang() {
 async function setProfileCloud(id, fields) {
   if (!supaClient) return true;
   const { error } = await supaClient.from("profiles").update(fields).eq("id", id);
-  if (error) { alert(ar("فشل التحديث على السحابة: ", "Cloud update failed: ") + error.message); return false; }
+  if (error) { toast(ar("فشل التحديث على السحابة. حاول مرة أخرى.", "Cloud update failed. Try again.")); return false; }
   return true;
 }
 async function approveStudent(id, plan) {
@@ -1141,56 +1252,74 @@ async function rejectStudent(id) {
   saveDB(); renderApp();
   toast(ar("تم رفض الطلب", "Request rejected"));
 }
+let _lastRefresh = 0;
 async function refreshFromCloud() {
-  if (!supaClient) return;
+  if (!supaClient || !currentUserId) return;
+  const now = Date.now(); if (now - _lastRefresh < 8000) return; _lastRefresh = now;
   try {
-    const { data: { user: sUser } } = await supaClient.auth.getUser();
-    if (!sUser) return;
-    const { data: me } = await supaClient.from("profiles").select("*").eq("id", sUser.id).maybeSingle();
-    const local = DB.users.find(x => x.id === sUser.id);
-    if (me && local) { local.status = me.status || local.status; local.plan = me.plan || local.plan; local.unlockedWeeks = me.unlocked_weeks || []; local.subEndsAt = me.sub_ends_at || null; }
+    const meR = await supaClient.from("profiles").select("*").eq("id", currentUserId).maybeSingle();
+    const local = getCurrentUser();
+    if (meR.data && local) { Object.assign(local, profileToUser(meR.data)); serverRole = meR.data.role === "admin" ? "admin" : "student"; }
     if (isAdmin()) {
-      const { data: all } = await supaClient.from("profiles").select("*");
-      (all || []).forEach(p => {
-        let u = DB.users.find(x => x.id === p.id);
-        if (!u) {
-          u = { id: p.id, name: p.name || p.email || "Student", email: p.email || "", password: "", phone: p.phone || "",
-                avatar: p.avatar || "🩺", role: p.role || "student", provider: p.provider || "email",
-                status: p.status || "pending", plan: p.plan || null, unlockedWeeks: p.unlocked_weeks || [], subEndsAt: p.sub_ends_at || null, createdAt: Date.now(), lastActive: Date.now() };
-          DB.users.push(u); ensureUserProgress(u.id);
-        } else {
-          u.status = p.status || u.status; u.plan = p.plan || u.plan; u.name = p.name || u.name; u.unlockedWeeks = p.unlocked_weeks || []; u.subEndsAt = p.sub_ends_at || null;
-        }
-      });
+      const [pr, st, la, lg] = await Promise.all([
+        supaClient.from("profiles").select("*").order("created_at", { ascending: false }).range(0, 4999),
+        supaClient.rpc("admin_student_stats"),
+        supaClient.rpc("admin_lecture_avgs"),
+        supaClient.from("activity_logs").select("id,user_id,user_name,type,detail,created_at").order("created_at", { ascending: false }).limit(80)
+      ]);
+      if (pr.data) DB.users = [getCurrentUser(), ...pr.data.filter(p => p.id !== currentUserId).map(profileToUser)].filter(Boolean);
+      if (st.data) { adminStats = {}; st.data.forEach(r => { adminStats[sid(r.user_id)] = { attempts: +r.attempts || 0, score_sum: +r.score_sum || 0, total_sum: +r.total_sum || 0, avg_best: r.avg_best == null ? null : +r.avg_best, mistakes: +r.mistakes || 0, tracked: +r.tracked || 0 }; }); }
+      if (la.data) { lecAvgs = {}; la.data.forEach(r => { lecAvgs[sid(r.lec_id)] = +r.avg_best || 0; }); }
+      if (lg.data) DB.logs = lg.data.map(r => ({ id: String(r.id), userId: sid(r.user_id), userName: capStr(r.user_name, 120), type: capStr(r.type, 20), detail: capStr(r.detail, 300), ts: Date.parse(r.created_at) || 0 }));
     }
-    saveDB(); renderApp();
-  } catch (e) { console.error("REFRESH ERROR:", e); }
+    if (!exam.active) renderApp();
+  } catch (e) { console.error("refresh failed"); }
 }
 
 let statusWatchId = null;
 function startStatusWatch() {
   if (!supaClient || statusWatchId) return;
   statusWatchId = setInterval(async () => {
+    if (document.hidden) return;
     const me = getCurrentUser();
     if (!me || isAdmin()) return;
     try {
-      const { data: { user: sUser } } = await supaClient.auth.getUser();
-      if (!sUser) return;
-      const { data: row } = await supaClient.from("profiles").select("status,plan,unlocked_weeks,sub_ends_at").eq("id", sUser.id).maybeSingle();
+      const { data: row } = await supaClient.from("profiles").select("status,plan,unlocked_weeks,sub_ends_at,device_token").eq("id", me.id).maybeSingle();
       if (!row) return;
+      if (DB.settings.singleDevice !== false && row.device_token && row.device_token !== myDevice()) {
+        toast(ar("تم تسجيل الدخول بحسابك من جهاز آخر.", "Your account was signed in on another device."));
+        await doLogout(); return;
+      }
+      const uw = JSON.stringify((row.unlocked_weeks || []).map(sid));
       const expiredNow = !!(row.sub_ends_at && new Date(row.sub_ends_at).getTime() < Date.now());
-      const changed = row.status !== me.status || (row.plan || null) !== (me.plan || null) ||
-        (row.sub_ends_at || null) !== (me.subEndsAt || null) || expiredNow ||
-        JSON.stringify(row.unlocked_weeks || []) !== JSON.stringify(me.unlockedWeeks || []);
+      const weeksChanged = uw !== JSON.stringify(me.unlockedWeeks || []);
+      const changed = row.status !== me.status || (row.plan || null) !== (me.plan || null) || (row.sub_ends_at || null) !== (me.subEndsAt || null) || expiredNow || weeksChanged;
       if (!changed) return;
-      me.status = row.status; me.plan = row.plan; me.unlockedWeeks = row.unlocked_weeks || []; me.subEndsAt = row.sub_ends_at || null;
-      saveDB();
+      Object.assign(me, profileToUser(Object.assign({ id: me.id, name: me.name, email: me.email, phone: me.phone, avatar: me.avatar, provider: me.provider, role: me.role }, row)));
       const blocked = me.status !== "active" || subExpired(me);
       if (blocked && exam.active) exitExamSession();
+      if (!blocked && weeksChanged) await loadContent();
       if (exam.active && !blocked) return;
       renderApp();
     } catch (e) { /* network hiccup: try again next tick */ }
   }, 30000);
+}
+
+function resetSessionState() {
+  clearTimeout(_flushT); _flushT = null;
+  if (statusWatchId) { clearInterval(statusWatchId); statusWatchId = null; }
+  serverRole = null; currentUserId = null;
+  const seed = createSeedDatabase();
+  DB.users = []; DB.progress = {}; DB.logs = []; DB.weeks = seed.weeks; DB.settings = Object.assign({}, seed.settings, { name: DB.settings.name, subtitle: DB.settings.subtitle });
+  adminStats = {}; lecAvgs = {}; _progressReady = false; _lastProgJson = null; _lastProfJson = null; _lastWeekJson = {}; _lastSettingsJson = null; _lastLegacyJson = null; _lastRefresh = 0;
+  _revision++; tab = "home"; mgrUid = null; closeStudentManager(); closeModal();
+  if (exam.active) { clearInterval(exam.timerId); exam.active = false; document.body.classList.remove("in-exam"); document.getElementById("examRoot").hidden = true; document.getElementById("calcRoot").hidden = true; }
+  try { localStorage.removeItem(DB_KEY); localStorage.removeItem(LEGACY_DB_KEY); } catch {}   // nothing of this user stays on a shared device
+}
+async function doLogout() {
+  try { if (_flushT) { clearTimeout(_flushT); _flushT = null; } if (supaClient && serverRole) { _syncAgain = false; await syncToSupabase(); } } catch {}
+  try { if (supaClient) await supaClient.auth.signOut(); } catch {}
+  resetSessionState(); renderRoot();
 }
 
 function renderRoot() {
@@ -1226,7 +1355,7 @@ function renderAuth() {
         <h1>${esc(DB.settings.name)}</h1>
         <p>${esc(DB.settings.subtitle)}</p>
         <div style="margin-top:10px">
-          <span class="badge">${cloudMode === "supabase" ? "☁️ Supabase Cloud Active" : ar("⚡ وضع المنصة التجريبي الجاهز (بدون Firebase)", "⚡ Instant Multi-User Demo Mode")}</span>
+          <span class="badge">${cloudMode === "supabase" ? "🔒 " + ar("اتصال آمن", "Secure connection") : "⚠️ " + ar("غير متصل بالخادم", "Offline")}</span>
         </div>
       </div>
 
@@ -1244,14 +1373,14 @@ function renderAuth() {
       <form id="authForm">
         ${authMode === "register" ? `
           <label class="field-label">${ar("الاسم الكامل", "Full Name")}</label>
-          <input id="aName" required placeholder="${ar("مثال: د. كريم محمد", "e.g. Dr. Karim Mohamed")}">
+          <input id="aName" required maxlength="80" autocomplete="name" placeholder="${ar("مثال: د. كريم محمد", "e.g. Dr. Karim Mohamed")}">
           <label class="field-label">${ar("الرقم الجامعي / الموبايل", "Student ID / Phone")}</label>
-          <input id="aPhone" placeholder="2025xxxx">
+          <input id="aPhone" maxlength="30" inputmode="tel" placeholder="2025xxxx">
         ` : ""}
         <label class="field-label">${ar("البريد الإلكتروني", "Email Address")}</label>
-        <input id="aEmail" type="email" required placeholder="name@example.com">
+        <input id="aEmail" type="email" required maxlength="254" autocomplete="email" placeholder="name@example.com">
         <label class="field-label">${ar("كلمة المرور", "Password")}</label>
-        <input id="aPass" type="password" required placeholder="••••••••">
+        <input id="aPass" type="password" required minlength="8" maxlength="72" autocomplete="current-password" placeholder="••••••••">
         <button type="submit" class="btn-primary btn-lg btn-block mt-2">
           ${authMode === "login" ? ar("دخول للمنصة", "Sign In to Platform") : ar("إنشاء حساب طالب", "Register Student Account")}
         </button>
@@ -1261,71 +1390,78 @@ function renderAuth() {
     </div>`;
 }
 
-function loginUser(u, methodLabel) {
-  if (u.status === "suspended") {
-    toast(ar("هذا الحساب موقوف حالياً من قِبل إدارة المنصة.", "This account is currently suspended by Admin."));
-    return;
+function safeCalc(src) {
+  src = String(src);
+  if (src.length > 200) throw new Error("long");
+  const t = src.match(/\d+\.?\d*|\.\d+|[-+*/()]/g) || [];
+  if (t.join("").length !== src.replace(/\s+/g, "").length) throw new Error("chars");
+  let i = 0;
+  const peek = () => t[i], next = () => t[i++];
+  function expr() { let v = term(); while (peek() === "+" || peek() === "-") { const o = next(), r = term(); v = o === "+" ? v + r : v - r; } return v; }
+  function term() { let v = fac(); while (peek() === "*" || peek() === "/") { const o = next(), r = fac(); v = o === "*" ? v * r : v / r; } return v; }
+  function fac() {
+    const x = next();
+    if (x === "-") return -fac();
+    if (x === "+") return fac();
+    if (x === "(") { const v = expr(); if (next() !== ")") throw new Error("paren"); return v; }
+    if (x === undefined || /^[*/)]$/.test(x)) throw new Error("syntax");
+    const n = parseFloat(x); if (!Number.isFinite(n)) throw new Error("num"); return n;
   }
-  currentUserId = u.id;
-  localStorage.setItem(SESSION_KEY, u.id);
-  logActivity(u, "login", methodLabel);
-  tab = u.role === "admin" ? "admin" : "home";
-  toast(ar(`أهلاً بيك يا ${u.name} 👋`, `Welcome, ${u.name} 👋`));
-  renderRoot();
+  const v = expr(); if (i !== t.length) throw new Error("trail"); return v;
 }
 
-function openGoogleDemoChooser() {
-  toast(ar("يرجى تفعيل Google OAuth من إعدادات Supabase أو تسجيل الدخول بالبريد الإلكتروني.", "Please enable Google OAuth in Supabase or sign in with email."));
+/* client-side brake on password guessing (the server also rate-limits) */
+const LF_KEY = "medstudy_lf_v1";
+function lfGet() { try { return JSON.parse(localStorage.getItem(LF_KEY) || "{}") || {}; } catch { return {}; } }
+function loginLockRemaining() { const s = lfGet(); return Math.max(0, (s.until || 0) - Date.now()); }
+function loginFailed() {
+  const s = lfGet(), n = (s.n || 0) + 1;
+  const until = n >= 5 ? Date.now() + Math.min(900000, 30000 * Math.pow(2, n - 5)) : 0;
+  try { localStorage.setItem(LF_KEY, JSON.stringify({ n, until })); } catch {}
 }
+function loginOk() { try { localStorage.removeItem(LF_KEY); } catch {} }
 
 document.getElementById("authRoot").addEventListener("click", async e => {
   const b = e.target.closest("[data-auth]");
   if (!b) return;
   const act = b.dataset.auth;
-  if (act === "lang") { UI.lang = UI.lang === "ar" ? "en" : "ar"; saveDB(); renderRoot(); }
-  else if (act === "theme") { UI.theme = UI.theme === "dark" ? "light" : "dark"; saveDB(); renderRoot(); }
-  else if (act === "mode") { authMode = b.dataset.val; renderAuth(); }
-
+  if (act === "lang") { UI.lang = UI.lang === "ar" ? "en" : "ar"; persistLocal(); renderRoot(); }
+  else if (act === "theme") { UI.theme = UI.theme === "dark" ? "light" : "dark"; persistLocal(); renderRoot(); }
+  else if (act === "mode") { authMode = b.dataset.val === "register" ? "register" : "login"; renderAuth(); }
   else if (act === "google") {
-    if (cloudMode === "supabase" && supaClient) {
-      const { error } = await supaClient.auth.signInWithOAuth({ provider: "google", options: { redirectTo: window.location.origin + window.location.pathname } });
-      if (error) toast(error.message);
-    } else {
-      openGoogleDemoChooser();
-    }
+    if (cloudMode !== "supabase" || !supaClient) return toast(ar("تعذر الاتصال بالخادم.", "Cannot reach the server."));
+    const { error } = await supaClient.auth.signInWithOAuth({ provider: "google", options: { redirectTo: window.location.origin + window.location.pathname } });
+    if (error) toast(ar("تعذر تسجيل الدخول بـ Google.", "Google sign-in failed."));
   }
 });
 
 document.getElementById("authRoot").addEventListener("submit", async e => {
   e.preventDefault();
+  if (cloudMode !== "supabase" || !supaClient) return toast(ar("تعذر الاتصال بالخادم. تأكد من الإنترنت وأعد تحميل الصفحة.", "Cannot reach the server. Check your connection and reload."));
+  const btn = e.target.querySelector("button[type=submit]");
+  if (btn && btn.disabled) return;
   const email = document.getElementById("aEmail").value.trim().toLowerCase();
   const pass = document.getElementById("aPass").value;
-  if (authMode === "login") {
-    if (cloudMode === "supabase" && supaClient) {
+  if (email.length > 254 || !/^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(email)) return toast(ar("البريد الإلكتروني غير صالح.", "Invalid email."));
+  if (pass.length > 72) return toast(ar("كلمة المرور طويلة جداً.", "Password too long."));
+  if (btn) btn.disabled = true;
+  try {
+    if (authMode === "login") {
+      const lock = loginLockRemaining();
+      if (lock > 0) return toast(ar(`محاولات كتير. جرّب بعد ${Math.ceil(lock / 1000)} ثانية.`, `Too many attempts. Try again in ${Math.ceil(lock / 1000)}s.`));
       const { error } = await supaClient.auth.signInWithPassword({ email, password: pass });
-      if (error) return toast(error.message);
-      return;
-    }
-    const u = DB.users.find(x => x.email.toLowerCase() === email && (x.password === pass || !x.password));
-    if (!u) return toast(ar("بيانات الدخول غير صحيحة. جرب الدخول السريع بالأسفل.", "Invalid credentials. Try Quick Demo below."));
-    loginUser(u, ar("تسجيل دخول بالبريد الإلكتروني", "Email Sign In"));
-  } else {
-    if (!DB.settings.allowSignup) return toast(ar("التسجيل مغلق حالياً من قِبل الإدارة.", "Registration is currently closed by Admin."));
-    const name = document.getElementById("aName").value.trim();
-    const phone = document.getElementById("aPhone").value.trim();
-    if (DB.users.some(x => x.email.toLowerCase() === email)) return toast(ar("هذا البريد مسجل بالفعل.", "Email already registered."));
-    if (cloudMode === "supabase" && supaClient) {
+      if (error) { loginFailed(); return toast(ar("بيانات الدخول غير صحيحة.", "Invalid credentials.")); }
+      loginOk();
+    } else {
+      const name = document.getElementById("aName").value.trim(), phone = document.getElementById("aPhone").value.trim();
+      if (name.length < 2 || name.length > 80) return toast(ar("اكتب اسمك الكامل (2–80 حرف).", "Enter your full name (2–80 chars)."));
+      if (!/^[0-9+\-\s]{0,30}$/.test(phone)) return toast(ar("الرقم الجامعي/الموبايل يقبل أرقام فقط.", "ID / phone: digits only."));
+      if (pass.length < 8 || !/[A-Za-z؀-ۿ]/.test(pass) || !/\d/.test(pass)) return toast(ar("كلمة المرور لازم 8 حروف على الأقل وفيها حروف وأرقام.", "Password: 8+ chars with letters and digits."));
       const { error } = await supaClient.auth.signUp({ email, password: pass, options: { data: { full_name: name, phone } } });
-      if (error) return toast(error.message);
-      toast(ar("تم إنشاء الحساب! تحقق من بريدك أو سجل الدخول.", "Account created!"));
-      return;
+      if (error) return toast(ar("تعذر إنشاء الحساب. جرّب بيانات أخرى أو سجّل الدخول.", "Could not create the account. Try different details or sign in."));
+      toast(ar("تم إنشاء الحساب! لو طُلب منك تأكيد البريد افتح رسالة التأكيد، ثم سجّل الدخول.", "Account created! Confirm your email if asked, then sign in."));
     }
-    const newUser = { id: "u_" + rid(), name, email, password: pass, phone, avatar: "🩺", role: "student", provider: "email", status: "pending", createdAt: Date.now(), lastActive: Date.now() };
-    DB.users.push(newUser);
-    ensureUserProgress(newUser.id);
-    logActivity(newUser, "signup", ar("إنشاء حساب طالب جديد", "New student signup"));
-    loginUser(newUser, ar("تسجيل دخول أول مرة", "First login"));
-  }
+  } finally { if (btn) btn.disabled = false; }
 });
 
 /* ==========================================================================
@@ -1597,9 +1733,10 @@ function viewHome() {
 function viewAdmin() {
   const students = DB.users.filter(u => u.role === "student");
   const active24h = students.filter(u => Date.now() - u.lastActive < 86400000).length;
-  const allHist = students.flatMap(u => ensureUserProgress(u.id).history);
-  const avgScore = allHist.length ? Math.round(allHist.reduce((n, h) => n + h.score, 0) / allHist.length) : 0;
-  const totalSolved = allHist.reduce((n, h) => n + h.total, 0);
+  const sv = students.map(u => adminStats[u.id]).filter(Boolean);
+  const nAtt = sv.reduce((n, x) => n + (x.attempts || 0), 0);
+  const avgScore = nAtt ? Math.round(sv.reduce((n, x) => n + (x.score_sum || 0), 0) / nAtt) : 0;
+  const totalSolved = Math.round(sv.reduce((n, x) => n + (x.total_sum || 0), 0));
   const exp = expiringStudents();
   const cntSt = st => students.filter(u => u.status === st).length;
   const totStu = Math.max(1, students.length);
@@ -1642,16 +1779,15 @@ function viewAdmin() {
       <div class="kpi-grid">
         <div class="kpi"><div class="kpi-top"><span>${ar("إجمالي الطلاب", "Total Students")}</span><span class="kpi-ico">${IC.users}</span></div><strong>${students.length}</strong><small>${students.filter(s => s.status === "active").length} ${ar("نشط", "active")}</small></div>
         <div class="kpi"><div class="kpi-top"><span>${ar("نشطين آخر 24 ساعة", "Active (24h)")}</span><span class="kpi-ico" style="background:var(--ok-bg);color:var(--ok)">${IC.activity}</span></div><strong>${active24h}</strong><small>${ar("دخول وتفاعل حديث", "recent activity")}</small></div>
-        <div class="kpi"><div class="kpi-top"><span>${ar("متوسط درجات المنصة", "Platform Avg")}</span><span class="kpi-ico">${IC.check}</span></div><strong>${avgScore}%</strong><small>${allHist.length} ${ar("امتحان مكتمل", "quizzes taken")}</small></div>
+        <div class="kpi"><div class="kpi-top"><span>${ar("متوسط درجات المنصة", "Platform Avg")}</span><span class="kpi-ico">${IC.check}</span></div><strong>${avgScore}%</strong><small>${nAtt} ${ar("امتحان مكتمل", "quizzes taken")}</small></div>
         <div class="kpi"><div class="kpi-top"><span>${ar("أسئلة تم حلها", "Questions Solved")}</span><span class="kpi-ico" style="background:var(--warn-bg);color:var(--warn)">${IC.exam}</span></div><strong>${totalSolved}</strong><small>${ar("إجمالي الإجابات", "total answers")}</small></div>
       </div>
 
       <div class="dash-grid">
         <div class="card">
           <h3 style="margin:0 0 14px;font-size:16px">${ar("أداء الطلاب حسب المحاضرة", "Lecture Performance Overview")}</h3>
-          ${allLectures().map(({ l }) => {
-            const sc = students.map(u => getLecProg(u.id, l.id).best).filter(v => v != null);
-            const avg = sc.length ? Math.round(sc.reduce((a, b) => a + b, 0) / sc.length) : 0;
+          ${allLectures().slice(0, 60).map(({ l }) => {
+            const avg = Math.round(lecAvgs[l.id] || 0);
             return `
               <div class="bar-row">
                 <div class="bar-lbl" title="${esc(l.title)}">${esc(l.title)}</div>
@@ -1698,6 +1834,9 @@ function renderAdminStudents(students) {
     if (!q) return true;
     return norm(u.name).includes(q) || norm(u.email).includes(q) || norm(u.phone).includes(q);
   });
+  const PAGE = 50, pages = Math.max(1, Math.ceil(filtered.length / PAGE));
+  if (stuPage >= pages) stuPage = pages - 1;
+  const pageRows = filtered.slice(stuPage * PAGE, (stuPage + 1) * PAGE);
 
   const allStu = DB.users.filter(u => u.role === "student");
   const cnt = st => allStu.filter(u => u.status === st).length;
@@ -1736,7 +1875,7 @@ function renderAdminStudents(students) {
             </tr>
           </thead>
           <tbody>
-            ${filtered.map(u => {
+            ${pageRows.map(u => {
               const st = userStats(u.id);
               return `
                 <tr>
@@ -1766,6 +1905,7 @@ function renderAdminStudents(students) {
           </tbody>
         </table>
       </div>
+      ${pages > 1 ? `<div class="row between mt-2"><button class="btn-soft btn-sm" data-act="stuPage" data-val="${stuPage - 1}" ${stuPage === 0 ? "disabled" : ""}>‹</button><span class="mu">${stuPage + 1} / ${pages} · ${filtered.length}</span><button class="btn-soft btn-sm" data-act="stuPage" data-val="${stuPage + 1}" ${stuPage >= pages - 1 ? "disabled" : ""}>›</button></div>` : ""}
     </div>`;
 }
 
@@ -1806,6 +1946,22 @@ function getCleanCurrentHtml() {
 }
 
 function renderAdminUpdates() {
+  if (ALLOW_OTA) return renderAdminUpdatesLegacy();
+  return `
+    <div class="update-status-banner"><div>
+      <span class="badge badge-ok">${IC.check} ${ar("التحديث التلقائي (OTA) متوقف لأسباب أمنية", "OTA auto-update disabled for security")}</span>
+      <div class="mu" style="font-size:13px;margin-top:6px">${ar("لتحديث المنصة: استبدل ملف index.html على الاستضافة (Netlify / Cloudflare Pages / GitHub Pages). حسابات الطلاب وبياناتهم على Supabase ولا تتأثر.", "To update: replace index.html on your host. Student data lives in Supabase and is unaffected.")}</div>
+    </div></div>
+    <div class="card">
+      <h3 style="margin:0 0 8px;font-size:16.5px">${IC.download} ${ar("نسخ احتياطي للمحتوى", "Content backup")}</h3>
+      <div class="row" style="gap:8px">
+        <button class="btn-soft btn-sm" style="flex:1" data-act="exportDB">${IC.download} ${ar("تحميل المحتوى (JSON)", "Backup content (JSON)")}</button>
+        <button class="btn-sm" style="flex:1" data-act="triggerRestoreDB">${IC.upload} ${ar("استرجاع محتوى", "Restore content")}</button>
+        <input type="file" id="restoreDbInput" accept=".json" hidden>
+      </div>
+    </div>`;
+}
+function renderAdminUpdatesLegacy() {
   const meta = getOtaMeta();
   const hasOta = !!localStorage.getItem(OTA_HTML_KEY);
   const hasPrev = !!localStorage.getItem(OTA_PREV_KEY);
@@ -1913,14 +2069,19 @@ function renderAdminUpdates() {
 }
 
 function renderAdminSettings() {
-  const cfg = getSupaConfig() || { url: "", anonKey: "" };
   const locked = !!DB.settings.platformLocked;
+  const single = DB.settings.singleDevice !== false;
   return `
     <div class="dash-grid">
       <div class="card">
         <h3 style="margin:0 0 8px;font-size:16px">${ar("قفل المنصة", "Lock Platform")}</h3>
         <p style="opacity:.8;font-size:13px;margin:0 0 12px">${ar("لما تقفلها، الطلاب بس اللي هيشوفوا شاشة الإغلاق. إنت هتفضل تدخل عادي.", "When locked, students see a closed screen. You can still access everything.")}</p>
         <button class="${locked ? "btn-ok" : "btn-danger"}" data-act="toggleLock">${locked ? ar("فتح المنصة للطلاب", "Unlock platform") : ar("قفل المنصة للطلاب", "Lock platform")}</button>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 8px;font-size:16px">${ar("جهاز واحد لكل حساب", "One device per account")}</h3>
+        <p style="opacity:.8;font-size:13px;margin:0 0 12px">${ar("لو متفعل: أي دخول جديد بنفس الحساب بيطلّع الجهاز القديم تلقائياً (يمنع مشاركة الحسابات).", "When on, a new login signs the previous device out (stops account sharing).")}</p>
+        <button class="${single ? "btn-ok" : "btn-soft"}" data-act="toggleSingleDevice">${single ? ar("مفعّل ✓", "On ✓") : ar("متوقف", "Off")}</button>
       </div>
       <div class="card">
         <h3 style="margin:0 0 8px;font-size:16px">${ar("تصحيح الأسئلة للطلاب", "Question feedback for students")}</h3>
@@ -1930,31 +2091,22 @@ function renderAdminSettings() {
       <div class="card">
         <h3 style="margin:0 0 12px;font-size:16px">${ar("إعدادات المنصة العامة", "Platform General Settings")}</h3>
         <label class="field-label">${ar("اسم المنصة", "Platform Name")}</label>
-        <input data-bind="settings" data-field="name" value="${esc(DB.settings.name)}">
+        <input maxlength="60" data-bind="settings" data-field="name" value="${esc(DB.settings.name)}">
         <label class="field-label">${ar("الوصف الترحيبي", "Welcome Subtitle")}</label>
-        <input data-bind="settings" data-field="subtitle" value="${esc(DB.settings.subtitle)}">
-        <label class="field-label">${ar("إيميل الأدمن الرئيسي (للتحكم التلقائي عند الدخول بـ Google)", "Primary Admin Email")}</label>
-        <input data-bind="settings" data-field="adminEmail" value="${esc(DB.settings.adminEmail)}">
+        <input maxlength="140" data-bind="settings" data-field="subtitle" value="${esc(DB.settings.subtitle)}">
         <div class="row between mt-2" style="padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border)">
           <b>${ar("السماح بتسجيل طلاب جدد", "Allow New Student Registrations")}</b>
           <button class="btn-sm ${DB.settings.allowSignup ? "btn-ok" : "btn-danger"}" data-act="toggleSignup">${DB.settings.allowSignup ? ar("مفتوح ✓", "Open ✓") : ar("مغلق ✕", "Closed ✕")}</button>
         </div>
       </div>
-
-      <div class="card" style="border-color:rgba(34,211,238,0.35)">
-        <h3 style="margin:0 0 8px;font-size:16px;display:flex;align-items:center;gap:8px">${IC.db} ${ar("ربط Supabase + تسجيل دخول Google (بدون Firebase)", "Supabase Cloud + Google OAuth (No Firebase)")}</h3>
-        <p class="mu" style="margin:0 0 10px;line-height:1.6">
-          ${ar("عشان المنصة تشتغل أونلاين لكل الطلاب بحسابات Google حقيقية وقاعدة بيانات PostgreSQL مجانية: اعمل مشروع مجاني على <b>supabase.com</b>، فعّل Google Provider من Authentication، وانسخ الرابط والمفتاح هنا:", "Create a free project on <b>supabase.com</b>, enable Google Provider in Authentication, run the SQL schema below, and paste your keys:")}
-        </p>
-        <label class="field-label">Supabase Project URL</label>
-        <input id="supaUrl" dir="ltr" value="${esc(cfg.url)}" placeholder="https://xxxx.supabase.co">
-        <label class="field-label">Supabase Anon Public Key</label>
-        <input id="supaKey" dir="ltr" value="${esc(cfg.anonKey)}" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6...">
-        <div class="row mt-2">
-          <button class="btn-primary" data-act="saveSupa">${IC.check} ${ar("حفظ وتفعيل Supabase", "Save & Connect")}</button>
-          <button class="btn-soft" data-act="copySql">${IC.copy} ${ar("نسخ كود SQL لقاعدة البيانات", "Copy PostgreSQL SQL")}</button>
+      <div class="card" style="border-color:rgba(52,211,153,0.4)">
+        <h3 style="margin:0 0 8px;font-size:16px">${IC.admin} ${ar("حالة الأمان", "Security status")}</h3>
+        <div class="mu" style="font-size:13px;line-height:2">
+          ✓ ${ar("الصلاحيات (أدمن / طالب / اشتراك / الأسابيع المفتوحة) مفروضة من قاعدة البيانات نفسها (RLS) مش من المتصفح", "Roles, subscription and unlocked weeks enforced by the database (RLS)")}<br>
+          ✓ ${ar("المحتوى بيتحمّل للطالب حسب الأسابيع المفتوحة له بس", "Content is delivered only for the weeks unlocked to each student")}<br>
+          ✓ ${ar("سياسة أمان المحتوى (CSP) + حماية من الـ XSS + تنظيف بيانات التقدم", "CSP + XSS protection + progress data sanitising")}<br>
+          ✓ ${ar("تحديث OTA متوقف · بدون باسوردات محلية · الاتصال بـ Supabase ثابت", "OTA disabled · no local passwords · fixed Supabase endpoint")}
         </div>
-        <div class="code-box mt-2">${esc(SUPABASE_SQL_SCHEMA)}</div>
       </div>
     </div>`;
 }
@@ -2299,7 +2451,9 @@ function finishExam() {
         } else { lp.m[qi] = { b: 0, d: now }; }
       });
       const pct = Math.round((s.c / exam.list.length) * 100);
-      ensureUserProgress(u.id).history.unshift({ id: rid(), title: exam.title, mode: exam.mode, score: pct, correct: s.c, total: exam.list.length, durationSec: exam.elapsedSec, ts: now });
+      const hist = ensureUserProgress(u.id).history;
+      hist.unshift({ id: rid(), title: capStr(exam.title, 200), mode: exam.mode, score: pct, correct: s.c, total: exam.list.length, durationSec: exam.elapsedSec, ts: now });
+      if (hist.length > 400) hist.length = 400;
       if (exam.meta?.type === "lec" && !exam.meta.isRetry) {
         const lp = getLecProg(u.id, exam.meta.lecId);
         lp.best = Math.max(lp.best || 0, pct);
@@ -2516,9 +2670,17 @@ function openModal(html) {
 }
 function closeModal() { const r = document.getElementById("modalRoot"); r.hidden = true; r.innerHTML = ""; }
 
-function openStudentReportModal(uid) {
+async function openStudentReportModal(uid) {
   const u = DB.users.find(x => x.id === uid);
   if (!u) return;
+  if (uid !== currentUserId && !DB.progress[uid]) {
+    toast(ar("جاري تحميل بيانات الطالب...", "Loading student data..."));
+    let p = null;
+    try { const r = await supaClient.from("student_progress").select("data").eq("user_id", uid).maybeSingle(); p = r.data && r.data.data; } catch (e) {}
+    DB.progress[uid] = sanitizeProgress(p);
+    const others = Object.keys(DB.progress).filter(k => k !== currentUserId);
+    if (others.length > 8) delete DB.progress[others[0]];
+  }
   const st = userStats(uid), prog = ensureUserProgress(uid);
   openModal(`
     <div class="modal-head">
@@ -2543,7 +2705,7 @@ function openStudentReportModal(uid) {
 
     <h4 style="margin:14px 0 8px">${ar("سجل الامتحانات", "Quiz History")}</h4>
     ${prog.history.length ? prog.history.slice(0, 8).map(h => `
-      <div class="ov-row"><span>${esc(h.title)} <small class="mu">(${h.mode} · ${timeAgo(h.ts)})</small></span><b style="color:${scoreColor(h.score)}">${h.score}% (${h.correct}/${h.total})</b></div>
+      <div class="ov-row"><span>${esc(h.title)} <small class="mu">(${esc(h.mode)} · ${timeAgo(h.ts)})</small></span><b style="color:${scoreColor(h.score)}">${h.score}% (${h.correct}/${h.total})</b></div>
     `).join("") : `<div class="mu">${ar("لم يقم بحل أي امتحانات بعد.", "No quizzes taken yet.")}</div>`}
 
     <div class="row between mt-2" style="padding-top:12px;border-top:1px solid var(--border)">
@@ -2592,31 +2754,30 @@ function openQuestionModal(lecId) {
    ========================================================================== */
 document.getElementById("shell").addEventListener("click", async e => {
   const nav = e.target.closest("[data-nav]");
-  if (nav) { tab = nav.dataset.nav; confirmKey = null; renderApp(true); window.scrollTo(0, 0); return; }
+  if (nav) { tab = nav.dataset.nav; confirmKey = null; renderApp(true); window.scrollTo(0, 0); if (tab === "admin") refreshFromCloud(); return; }
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const act = b.dataset.act, id = b.dataset.id, val = b.dataset.val, wi = +b.dataset.wi;
 
-  if (act === "logout") {
-    if (cloudMode === "supabase" && supaClient) await supaClient.auth.signOut();
-    currentUserId = null; localStorage.removeItem(SESSION_KEY); renderRoot();
-  }
+  if (act === "logout") { await doLogout(); }
   else if (act === "toggleTheme") { UI.theme = UI.theme === "dark" ? "light" : "dark"; saveDB(); renderApp(); }
   else if (act === "setTheme") { UI.theme = val; saveDB(); renderApp(); }
   else if (act === "toggleLang") { UI.lang = UI.lang === "ar" ? "en" : "ar"; saveDB(); renderApp(); }
   else if (act === "setMode") { UI.mode = val; saveDB(); renderApp(); }
   else if (act === "setAvatar") { getCurrentUser().avatar = val; saveDB(); renderApp(); }
   else if (act === "adminTab") { adminSubTab = val; renderApp(); }
-  else if (act === "stuFilter") { stuFilter = val; renderApp(); }
-  else if (act === "viewStudent") { openStudentReportModal(id); }
-  else if (act === "toggleFeedback") { DB.settings.examFeedback = DB.settings.examFeedback === "instant" ? "end" : "instant"; saveDB(); renderApp(); toast(ar("تم تغيير طريقة التصحيح ✓", "Feedback mode updated ✓")); }
-  else if (act === "toggleLock") { DB.settings.platformLocked = !DB.settings.platformLocked; saveDB(); renderApp(); toast(DB.settings.platformLocked ? ar("تم قفل المنصة للطلاب", "Platform locked for students") : ar("تم فتح المنصة", "Platform unlocked")); }
-  else if (act === "approvePlan") { approveStudent(id, val); }
-  else if (act === "setWeeks") { setStudentWeeks(id); }
-  else if (act === "setEnd") { setStudentEnd(id); }
-  else if (act === "manage") { openStudentManager(id); }
-  else if (act === "rejectStudent") { rejectStudent(id); }
-  else if (act === "toggleSuspend") {
+  else if (act === "stuFilter") { stuFilter = val; stuPage = 0; renderApp(); }
+  else if (act === "stuPage") { stuPage = Math.max(0, +val || 0); renderApp(); }
+  else if (act === "toggleSingleDevice" && isAdmin()) { DB.settings.singleDevice = DB.settings.singleDevice === false; saveDB(); renderApp(); }
+  else if (act === "viewStudent" && isAdmin()) { openStudentReportModal(id); }
+  else if (act === "toggleFeedback" && isAdmin()) { DB.settings.examFeedback = DB.settings.examFeedback === "instant" ? "end" : "instant"; saveDB(); renderApp(); toast(ar("تم تغيير طريقة التصحيح ✓", "Feedback mode updated ✓")); }
+  else if (act === "toggleLock" && isAdmin()) { DB.settings.platformLocked = !DB.settings.platformLocked; saveDB(); renderApp(); toast(DB.settings.platformLocked ? ar("تم قفل المنصة للطلاب", "Platform locked for students") : ar("تم فتح المنصة", "Platform unlocked")); }
+  else if (act === "approvePlan" && isAdmin()) { approveStudent(id, val); }
+  else if (act === "setWeeks" && isAdmin()) { setStudentWeeks(id); }
+  else if (act === "setEnd" && isAdmin()) { setStudentEnd(id); }
+  else if (act === "manage" && isAdmin()) { openStudentManager(id); }
+  else if (act === "rejectStudent" && isAdmin()) { rejectStudent(id); }
+  else if (act === "toggleSuspend" && isAdmin()) {
     const u = DB.users.find(x => x.id === id);
     if (u) {
       const next = u.status === "active" ? "suspended" : "active";
@@ -2624,16 +2785,7 @@ document.getElementById("shell").addEventListener("click", async e => {
       u.status = next; saveDB(); renderApp(); toast(ar("تم تحديث حالة الحساب ✓", "Account status updated ✓"));
     }
   }
-  else if (act === "toggleSignup") { DB.settings.allowSignup = !DB.settings.allowSignup; saveDB(); renderApp(); }
-  else if (act === "copySql") { copyText(SUPABASE_SQL_SCHEMA); }
-  else if (act === "saveSupa") {
-    const url = document.getElementById("supaUrl").value.trim(), anonKey = document.getElementById("supaKey").value.trim();
-    if (!url || !anonKey) { localStorage.removeItem(SUPABASE_CONFIG_KEY); cloudMode = "local"; toast(ar("تم الرجوع للوضع التجريبي المحلي.", "Switched to local demo mode.")); renderApp(); return; }
-    localStorage.setItem(SUPABASE_CONFIG_KEY, JSON.stringify({ url, anonKey }));
-    await initSupabase();
-    toast(ar("تم حفظ إعدادات Supabase وتفعيلها ✓", "Supabase connected ✓"));
-    renderApp();
-  }
+  else if (act === "toggleSignup" && isAdmin()) { DB.settings.allowSignup = !DB.settings.allowSignup; saveDB(); renderApp(); }
   else if (act === "addWeek" && isAdmin()) { const nw = { id: "wk_" + rid(), lec: [], pr: [] }; DB.weeks.push(nw); openWeeks.add(nw.id); saveDB(); renderApp(); }
   else if (act === "toggleWeek") { openWeeks.has(id) ? openWeeks.delete(id) : openWeeks.add(id); renderApp(); }
   else if (act === "delWeek" && isAdmin()) {
@@ -2678,10 +2830,11 @@ document.getElementById("shell").addEventListener("click", async e => {
   else if (act === "cxLec") { cx.sel[id] = !cx.sel[id]; renderApp(); }
   else if (act === "cxSrc") { cx.src = val; renderApp(); }
   else if (act === "cxStart") { const pool = shuffle(getCustomPool()).slice(0, cx.count); startExamSession({ title: ar("امتحان مخصص", "Custom Exam"), scope: "Custom", list: pool, limitMin: cx.mins, meta: { type: "cus" } }); }
-  else if (act === "exportDB") {
-    const blob = new Blob([JSON.stringify(DB, null, 2)], { type: "application/json" });
-    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "medstudy-platform-backup.json"; a.click();
-    toast(ar("تم تصدير نسخة المنصة ✓", "Backup exported ✓"));
+  else if (act === "exportDB" && isAdmin()) {
+    const blob = new Blob([JSON.stringify({ settings: DB.settings, weeks: DB.weeks.filter(w => !w.locked) })], { type: "application/json" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "medstudy-content-backup.json"; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast(ar("تم تصدير نسخة المحتوى ✓", "Backup exported ✓"));
   }
   else if (act === "downloadCurrentHtml" && isAdmin()) {
     const cleanHtml = await getCleanCurrentHtml();
@@ -2697,10 +2850,10 @@ document.getElementById("shell").addEventListener("click", async e => {
   else if (act === "triggerRestoreDB" && isAdmin()) {
     document.getElementById("restoreDbInput")?.click();
   }
-  else if (act === "pickOtaFile" && isAdmin()) {
+  else if (act === "pickOtaFile" && isAdmin() && ALLOW_OTA) {
     document.getElementById("otaFileInput")?.click();
   }
-  else if (act === "applyOtaUpdate" && isAdmin()) {
+  else if (act === "applyOtaUpdate" && isAdmin() && ALLOW_OTA) {
     if (!pendingOta || !pendingOta.valid) return;
     const verInput = document.getElementById("otaVerInput");
     const newVer = (verInput?.value || "").trim() || ("v1." + Date.now().toString().slice(-3));
@@ -2730,7 +2883,7 @@ document.getElementById("shell").addEventListener("click", async e => {
       toast(ar("تعذّر حفظ التحديث (قد يكون حجم الملف كبيراً جداً).", "Failed to save update: " + (err?.message || "")));
     }
   }
-  else if (act === "rollbackOta" && isAdmin()) {
+  else if (act === "rollbackOta" && isAdmin() && ALLOW_OTA) {
     const prev = localStorage.getItem(OTA_PREV_KEY);
     if (!prev) return;
     const prevVer = "rollback-" + Date.now().toString().slice(-4);
@@ -2749,7 +2902,7 @@ document.getElementById("shell").addEventListener("click", async e => {
     toast(ar("جاري الرجوع للنسخة السابقة...", "Rolling back to previous version..."));
     setTimeout(() => location.reload(), 600);
   }
-  else if (act === "resetOtaOriginal" && isAdmin()) {
+  else if (act === "resetOtaOriginal" && isAdmin() && ALLOW_OTA) {
     localStorage.removeItem(OTA_HTML_KEY);
     localStorage.removeItem(OTA_META_KEY);
     if (cloudMode === "supabase" && supaClient) {
@@ -2769,12 +2922,12 @@ document.getElementById("shell").addEventListener("click", async e => {
 
 document.getElementById("shell").addEventListener("input", e => {
   const el = e.target;
-  if (el.id === "lecSearch") { searchQ = el.value; renderApp(); document.getElementById("lecSearch")?.focus(); return; }
-  if (el.id === "stuSearchBox") { stuSearch = el.value; renderApp(); const x = document.getElementById("stuSearchBox"); if (x) { x.focus(); x.setSelectionRange(x.value.length, x.value.length); } return; }
+  if (el.id === "lecSearch") { searchQ = el.value.slice(0, 100); clearTimeout(_searchT); _searchT = setTimeout(() => { renderApp(); const x = document.getElementById("lecSearch"); if (x) { x.focus(); x.setSelectionRange(x.value.length, x.value.length); } }, 140); return; }
+  if (el.id === "stuSearchBox") { stuSearch = el.value.slice(0, 100); stuPage = 0; clearTimeout(_searchT); _searchT = setTimeout(() => { renderApp(); const x = document.getElementById("stuSearchBox"); if (x) { x.focus(); x.setSelectionRange(x.value.length, x.value.length); } }, 140); return; }
   if (el.id === "cxCount") { cx.count = Math.max(1, +el.value || 1); return; }
   if (el.id === "cxMins") { cx.mins = Math.max(1, +el.value || 1); return; }
-  if (el.dataset.bind === "prof") { getCurrentUser()[el.dataset.field] = el.value; saveDB(); }
-  else if (el.dataset.bind === "settings" && isAdmin()) { DB.settings[el.dataset.field] = el.value; saveDB(); }
+  if (el.dataset.bind === "prof") { const f = el.dataset.field; if (f === "name" || f === "phone") { getCurrentUser()[f] = el.value.slice(0, f === "name" ? 80 : 30); saveDB(); } }
+  else if (el.dataset.bind === "settings" && isAdmin()) { const f = el.dataset.field; if (f === "name" || f === "subtitle") { DB.settings[f] = el.value.slice(0, f === "name" ? 60 : 140); saveDB(); } }
   else if (el.dataset.bind === "lec" && isAdmin()) { const f = findLecture(el.dataset.id); if (f) { f.l[el.dataset.field] = el.value; saveDB(); } }
   else if (el.dataset.bind === "pr" && isAdmin()) { const p = DB.weeks[+el.dataset.wi]?.pr.find(x => x.id === el.dataset.id); if (p) { p[el.dataset.field] = el.value; saveDB(); } }
 });
@@ -2799,7 +2952,7 @@ function handleOtaFileSelected(file) {
 }
 
 document.getElementById("shell").addEventListener("change", e => {
-  if (e.target.id === "otaFileInput" && isAdmin()) {
+  if (e.target.id === "otaFileInput" && isAdmin() && ALLOW_OTA) {
     handleOtaFileSelected(e.target.files?.[0]);
   } else if (e.target.id === "restoreDbInput" && isAdmin()) {
     const file = e.target.files?.[0];
@@ -2808,10 +2961,11 @@ document.getElementById("shell").addEventListener("change", e => {
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result || ""));
-        if (!Array.isArray(parsed.users) || !Array.isArray(parsed.weeks)) throw new Error();
-        DB = parsed;
+        if (!parsed || !Array.isArray(parsed.weeks)) throw new Error();
+        DB.weeks = sanitizeWeeks(parsed.weeks);
+        if (parsed.settings && typeof parsed.settings === "object") Object.assign(DB.settings, pickSettings(parsed.settings));
         saveDB();
-        toast(ar("تم استرجاع بيانات وحسابات الطلاب بنجاح ✓", "Student data restored ✓"));
+        toast(ar("تم استرجاع المحتوى بنجاح ✓", "Content restored ✓"));
         renderApp();
       } catch {
         toast(ar("ملف النسخة الاحتياطية غير صالح.", "Invalid JSON backup file."));
@@ -2881,17 +3035,16 @@ document.getElementById("calcRoot").addEventListener("click", e => {
   if (k === "close") { exam.calcOpen = false; renderCalculator(); return; }
   if (k === "C") exam.calcVal = "0";
   else if (k === "⌫") exam.calcVal = exam.calcVal.length > 1 ? exam.calcVal.slice(0, -1) : "0";
-  else if (k === "=") { try { const r = Function(`"use strict";return (${exam.calcVal.replace(/[^0-9+\-*/().]/g, "") || 0})`)(); exam.calcVal = Number.isFinite(r) ? String(+r.toFixed(6)) : "Error"; } catch { exam.calcVal = "Error"; } }
+  else if (k === "=") { try { const r = safeCalc(exam.calcVal); exam.calcVal = Number.isFinite(r) ? String(+r.toFixed(6)) : "Error"; } catch { exam.calcVal = "Error"; } }
   else exam.calcVal = (exam.calcVal === "0" || exam.calcVal === "Error") ? k : exam.calcVal + k;
   renderCalculator();
 });
 
-document.getElementById("modalRoot").addEventListener("click", e => {
+document.getElementById("modalRoot").addEventListener("click", async e => {
   if (e.target.dataset.modal === "backdrop" || e.target.closest("[data-modal='close']")) { closeModal(); return; }
   const b = e.target.closest("[data-modal]"); if (!b) return;
   const act = b.dataset.modal, val = b.dataset.val;
-  if (act === "pickGoogle") { closeModal(); const u = DB.users.find(x => x.id === val); if (u) loginUser(u, ar("تسجيل دخول عبر Google", "Google Sign In")); }
-  else if (act === "copyPrompt") { copyText(AI_PROMPT); }
+  if (act === "copyPrompt") { copyText(AI_PROMPT); }
   else if (act === "saveNewLec") {
     const wi = +document.getElementById("mLecWeek").value, title = document.getElementById("mLecTitle").value.trim(), subject = document.getElementById("mLecSubj").value.trim(), time = document.getElementById("mLecTime").value.trim(), jtxt = document.getElementById("mLecJson").value.trim();
     let qs = []; if (jtxt) { try { qs = parseQuizJSON(jtxt).questions; } catch (err) { return toast(err.message); } }
@@ -2904,7 +3057,12 @@ document.getElementById("modalRoot").addEventListener("click", e => {
     catch (err) { toast(err.message); }
   }
   else if (act === "delQ") { const f = findLecture(qModalLecId); if (f) { f.l.q.splice(+val, 1); saveDB(); openQuestionModal(qModalLecId); renderApp(); } }
-  else if (act === "resetStu") { DB.progress[val] = { lec: {}, pr: {}, notes: {}, history: [] }; saveDB(); closeModal(); renderApp(); toast(ar("تم تصفير تقدم الطالب ✓", "Student progress reset ✓")); }
+  else if (act === "resetStu" && isAdmin()) {
+    const r = await supaClient.from("student_progress").upsert({ user_id: val, data: emptyProgress(), updated_at: new Date().toISOString() });
+    if (r.error) return toast(ar("فشل التصفير.", "Reset failed."));
+    DB.progress[val] = emptyProgress(); if (val === currentUserId) _lastProgJson = JSON.stringify(DB.progress[val]);
+    delete adminStats[val]; closeModal(); renderApp(); toast(ar("تم تصفير تقدم الطالب ✓", "Student progress reset ✓"));
+  }
 });
 
 document.addEventListener("keydown", e => {
@@ -2920,6 +3078,8 @@ document.addEventListener("keydown", e => {
    11. BOOT PLATFORM
    ========================================================================== */
 loadDB();
+window.addEventListener("pagehide", flushNow);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushNow(); });
 initSupabase().then(() => renderRoot());
 </script>
 </body>
