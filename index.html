@@ -696,6 +696,19 @@ textarea { resize: vertical; min-height: 92px; }
 }
 .mini-room-card:hover { border-color: var(--warn); transform: translateY(-1px); }
 
+/* Live room ticker (top bar, next to level) */
+.room-ticker{width:236px;max-width:48vw;height:34px;flex:0 1 auto}
+.room-ticker[hidden]{display:none}
+.rt-btn{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;width:100%;height:100%;padding:0 10px;border-radius:10px;
+  background:linear-gradient(135deg,rgba(245,158,11,.2),rgba(124,107,255,.22));border:1px solid rgba(251,191,36,.55);color:var(--tx);font-size:12px;font-weight:700;overflow:hidden}
+.rt-btn:hover{border-color:var(--warn)}
+.rt-track{flex:1;min-width:0;overflow:hidden;white-space:nowrap;direction:ltr;mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)}
+.rt-text{display:inline-block;padding-right:36px;unicode-bidi:plaintext;animation:rtScroll 12s linear infinite}
+.rt-go{background:var(--warn);color:#1f1300;border-radius:7px;padding:2px 8px;font-size:11px;font-weight:900;flex:none}
+.room-ticker.rt-flash .rt-btn{animation:rtFlash .9s ease 3}
+@keyframes rtScroll{0%,18%{transform:translateX(0)}100%{transform:translateX(-100%)}}
+@keyframes rtFlash{0%,100%{box-shadow:0 0 0 0 rgba(251,191,36,0)}50%{box-shadow:0 0 0 6px rgba(251,191,36,.35)}}
+@media (prefers-reduced-motion:reduce){.rt-text{animation:none;padding:0}}
 /* Premium Admin Hero & Royal Theme */
 .admin-premium-hero {
   background: linear-gradient(135deg, rgba(245, 158, 11, 0.18) 0%, rgba(124, 107, 255, 0.22) 52%, rgba(6, 182, 212, 0.16) 100%), var(--surface);
@@ -1590,6 +1603,7 @@ function resetSessionState() {
   if (exam.active) { clearInterval(exam.timerId); exam.active = false; document.body.classList.remove("in-exam"); document.getElementById("examRoot").hidden = true; document.getElementById("calcRoot").hidden = true; }
   stopRealtimeHub();
   exitBattleScreen(false);
+  clearInterval(_tickTimer); _tickTimer = null; _tickSeen = new Set(); _tickShown = "";
   liveBroadcasts = []; liveRooms = []; liveLeaderboard = [];
   document.getElementById("bcAlertRoot").hidden = true;
   try { localStorage.removeItem(DB_KEY); localStorage.removeItem(LEGACY_DB_KEY); } catch {}   // nothing of this user stays on a shared device
@@ -1820,6 +1834,7 @@ function renderShellChrome() {
     <div style="flex:1"></div>
     <div class="topbar-actions">
       <span class="badge ${admin ? "badge-premium" : ""}">${admin ? IC.crown : IC.profile} ${admin ? ar("أدمن PRO", "Admin PRO") : `Lv.${getUserLevel(user)} · ${ar("طالب", "Student")}`}</span>
+      <div id="roomTicker" class="room-ticker" hidden></div>
       <button class="btn-icon bell-btn" data-act="openBroadcastInbox" title="${ar("رسائل وتنبيهات الإدارة", "Admin Broadcasts")}">
         ${IC.bell}
         ${getUnreadBroadcastCount() ? `<span class="bell-dot">${getUnreadBroadcastCount()}</span>` : ""}
@@ -1836,6 +1851,7 @@ function renderShellChrome() {
   document.getElementById("dock").innerHTML = navItems.map(([k, ic, lbl]) => `
     <button class="${tab === k ? "on" : ""}" data-nav="${k}">${ic}<span>${lbl}</span></button>
   `).join("");
+  updateRoomTicker(false);
 }
 
 const PLAN_INFO = {
@@ -3256,7 +3272,7 @@ document.getElementById("shell").addEventListener("click", async e => {
   }
   else if (act === "createBattleRoom") { await createLiveBattleRoom(); }
   else if (act === "startBotBattle") { startBotPracticeBattle(); }
-  else if (act === "joinBattleRoom") { await joinLiveBattleRoom(id); }
+  else if (act === "joinBattleRoom" || act === "tickerJoin") { await joinLiveBattleRoom(id); }
   else if (act === "cancelBattleRoom") { await cancelLiveBattleRoom(id); }
   else if (act === "refreshBattles") {
     await Promise.all([loadLiveBattleRooms(), loadBattleLeaderboard()]);
@@ -4036,6 +4052,9 @@ const battle = {
   cdTimer: null,
   tickTimer: null,
   botTimer: null,
+  pollTimer: null,
+  pending: null,
+  sending: false,
   startMs: 0,
   elapsedMs: 0,
   rewardProcessed: false,
@@ -4059,7 +4078,7 @@ async function loadLiveBattleRooms() {
     }
     if (!exam.active && !battle.active && (tab === "home" || tab === "battle" || (tab === "admin" && adminSubTab === "battles"))) {
       renderApp();
-    }
+    } else updateRoomTicker(true);
   } catch {}
 }
 
@@ -4103,12 +4122,12 @@ function initRealtimeHub() {
             liveRooms.unshift(rec);
           }
           if (battle.active && !battle.isBot && battle.room?.id === rec.id) {
-            onLiveBattleRoomUpdate(rec);
+            onLiveBattleRoomUpdate(mergeRoom(rec));
           }
         }
         if (!exam.active && !battle.active && (tab === "home" || tab === "battle" || (tab === "admin" && adminSubTab === "battles"))) {
           renderApp();
-        }
+        } else updateRoomTicker(true);
       })
       .subscribe();
   } catch (e) { console.error("realtime err"); }
@@ -4119,6 +4138,128 @@ function stopRealtimeHub() {
     try { supaClient.removeChannel(realtimeChannel); } catch {}
   }
   realtimeChannel = null;
+}
+
+/* ---------- Top-bar live room ticker ---------- */
+let _tickIdx = 0, _tickTimer = null, _tickSeen = new Set(), _tickShown = "";
+function tickerRooms() {
+  const u = getCurrentUser();
+  if (!u || DB.settings.battlesEnabled === false) return [];
+  const cutoff = Date.now() - 3600000;
+  return liveRooms.filter(r => r.status === "waiting" && r.host_id !== u.id && Date.parse(r.created_at) > cutoff && !!findLecture(r.lec_id));
+}
+function updateRoomTicker(allowFlash) {
+  const el = document.getElementById("roomTicker");
+  if (!el) return;
+  const rooms = tickerRooms();
+  if (!rooms.length) { el.hidden = true; el.innerHTML = ""; _tickShown = ""; clearInterval(_tickTimer); _tickTimer = null; _tickSeen = new Set(); return; }
+  const fresh = rooms.some(r => !_tickSeen.has(r.id));
+  const firstRun = _tickSeen.size === 0 && !allowFlash;
+  rooms.forEach(r => _tickSeen.add(r.id));
+  if (_tickIdx >= rooms.length) _tickIdx = 0;
+  const r = rooms[_tickIdx];
+  const key = r.id + "|" + rooms.length;
+  el.hidden = false;
+  if (key !== _tickShown) {
+    _tickShown = key;
+    el.innerHTML = `<button class="rt-btn" data-act="tickerJoin" data-id="${esc(r.id)}" title="${esc(ar("اضغط لدخول التحدي فوراً", "Tap to join the battle now"))}">
+      <span class="live-dot"></span>
+      <span class="rt-track"><span class="rt-text">⚔️ ${esc(r.host_name)} ${ar("بيتحداك", "challenges you")} · ${esc(r.lec_title)} · ${r.q_count} ${ar("أسئلة", "Q")}${rooms.length > 1 ? ` · (+${rooms.length - 1})` : ""}</span></span>
+      <span class="rt-go">${ar("ادخل", "Join")}</span>
+    </button>`;
+  }
+  if (fresh && allowFlash && !firstRun) { el.classList.remove("rt-flash"); void el.offsetWidth; el.classList.add("rt-flash"); }
+  if (rooms.length > 1 && !_tickTimer) {
+    _tickTimer = setInterval(() => { if (document.hidden) return; _tickIdx++; updateRoomTicker(false); }, 6000);
+  } else if (rooms.length <= 1 && _tickTimer) { clearInterval(_tickTimer); _tickTimer = null; }
+}
+
+/* ---------- Fast room sync: broadcast channel + single-row poll ---------- */
+let roomChan = null;
+const _RANK = { waiting: 0, countdown: 1, playing: 2, finished: 3, cancelled: 4 };
+function openRoomChannel(roomId) {
+  closeRoomChannel();
+  if (!supaClient || !roomId) return;
+  try {
+    roomChan = supaClient.channel("room:" + roomId, { config: { broadcast: { self: false } } })
+      .on("broadcast", { event: "prog" }, ({ payload }) => onRoomBroadcast("prog", payload))
+      .on("broadcast", { event: "join" }, ({ payload }) => onRoomBroadcast("join", payload))
+      .subscribe();
+  } catch {}
+}
+function closeRoomChannel() {
+  if (roomChan && supaClient) { try { supaClient.removeChannel(roomChan); } catch {} }
+  roomChan = null;
+}
+function sendRoom(event, payload) { try { if (roomChan) roomChan.send({ type: "broadcast", event, payload }); } catch {} }
+function onRoomBroadcast(kind, p) {
+  if (!battle.active || battle.isBot || !battle.room || !p || p.rid !== battle.room.id) return;
+  const r = battle.room;
+  if (kind === "join") { fetchRoomNow(); return; }
+  const opp = battle.role === "host" ? "guest" : "host";
+  if (!r[opp + "_id"] || p.uid !== r[opp + "_id"]) { fetchRoomNow(); return; }
+  const prog = Math.max(0, Math.min(r.q_count, p.progress | 0));
+  if (prog > (r[opp + "_progress"] || 0)) {
+    r[opp + "_progress"] = prog;
+    r[opp + "_score"] = Math.max(0, Math.min(r.q_count, p.score | 0));
+    updateBattleBars();
+  }
+  if (p.done) fetchRoomNow();   // the winner is decided by the database only
+}
+let _fetching = false;
+async function fetchRoomNow() {
+  if (!supaClient || !battle.active || battle.isBot || !battle.room || _fetching) return;
+  _fetching = true;
+  try {
+    const { data } = await supaClient.from("battle_rooms").select("*").eq("id", battle.room.id).maybeSingle();
+    if (data && battle.active && battle.room && data.id === battle.room.id) onLiveBattleRoomUpdate(mergeRoom(data));
+    else if (!data && battle.active && !battle.isBot && battle.room && battle.room.status === "waiting") { toast(ar("تم إلغاء غرفة المواجهة.", "Battle room was cancelled.")); exitBattleScreen(true); }
+  } catch {} finally { _fetching = false; }
+}
+/* never let an older server row roll my own screen backwards */
+function mergeRoom(fresh) {
+  const cur = battle.room;
+  if (!cur || cur.id !== fresh.id) return fresh;
+  const out = Object.assign({}, fresh);
+  if ((_RANK[cur.status] ?? 0) > (_RANK[fresh.status] ?? 0)) out.status = cur.status;
+  const me = battle.role;
+  if ((cur[me + "_progress"] || 0) > (fresh[me + "_progress"] || 0)) {
+    out[me + "_progress"] = cur[me + "_progress"]; out[me + "_score"] = cur[me + "_score"];
+    out[me + "_done"] = cur[me + "_done"]; out[me + "_finish_ms"] = cur[me + "_finish_ms"];
+  }
+  const opp = me === "host" ? "guest" : "host";
+  if ((cur[opp + "_progress"] || 0) > (fresh[opp + "_progress"] || 0)) out[opp + "_progress"] = cur[opp + "_progress"];
+  return out;
+}
+function startRoomPoll() {
+  clearInterval(battle.pollTimer);
+  if (battle.isBot) return;
+  battle.pollTimer = setInterval(() => {
+    if (!battle.active || document.hidden) return;
+    const st = battle.room?.status;
+    if (st === "finished" && battle.rewardProcessed) { clearInterval(battle.pollTimer); return; }
+    fetchRoomNow();
+  }, 2500);
+}
+function updateBattleBars() {
+  const r = battle.room; if (!r) return;
+  const set = (id, fn) => { const e = document.getElementById(id); if (e) fn(e); };
+  const hp = Math.round(((r.host_progress || 0) / Math.max(1, r.q_count)) * 100);
+  const gp = Math.round(((r.guest_progress || 0) / Math.max(1, r.q_count)) * 100);
+  set("btlHBar", e => e.style.width = hp + "%"); set("btlGBar", e => e.style.width = gp + "%");
+  set("btlHProg", e => e.textContent = `${r.host_progress || 0}/${r.q_count}`);
+  set("btlGProg", e => e.textContent = `${r.guest_progress || 0}/${r.q_count}`);
+}
+async function leaveBattle() {
+  const r = battle.room;
+  if (r && !battle.isBot && supaClient && r.status === "playing" && !battle.done) {
+    const u = getCurrentUser();
+    const oppId = battle.role === "host" ? r.guest_id : r.host_id;
+    const oppName = battle.role === "host" ? r.guest_name : r.host_name;
+    if (oppId && u && !confirm(ar("لو انسحبت هتخسر المواجهة. متأكد؟", "Leaving forfeits the match. Sure?"))) return;
+    try { await supaClient.from("battle_rooms").update({ status: "finished", winner_id: oppId, winner_name: oppName }).eq("id", r.id).neq("status", "finished"); } catch {}
+  }
+  exitBattleScreen(true);
 }
 
 /* Mini Live Battles Widget shown on Home screen to all students */
@@ -4391,21 +4532,24 @@ function startBotPracticeBattle() {
 
 function openBattleRoomScreen(room, role, lecObj, isBot) {
   clearInterval(battle.cdTimer); clearInterval(battle.tickTimer); clearInterval(battle.botTimer);
+  if (!isBot) { openRoomChannel(room.id); startRoomPoll(); } else closeRoomChannel();
   const qIndices = Array.isArray(room.q_indices) ? room.q_indices : [];
   const questions = qIndices.map(i => lecObj.q[i]).filter(Boolean);
   Object.assign(battle, {
     active: true, isBot, room, role, questions,
-    idx: 0, score: 0, done: false, lockedUntil: 0, penaltyMsg: "",
+    idx: 0, score: 0, done: false, lockedUntil: 0, penaltyMsg: "", pending: null, sending: false,
     countdown: 3, startMs: 0, elapsedMs: 0, rewardProcessed: false, rewardSummary: null
   });
   document.getElementById("shell").hidden = true;
   document.getElementById("battleRoot").hidden = false;
   if (room.status === "countdown") beginBattleCountdown();
   renderBattleScreen();
+  if (!isBot && role === "guest") setTimeout(() => sendRoom("join", { rid: room.id, uid: getCurrentUser()?.id }), 400);
 }
 
 function exitBattleScreen(goToShell = true) {
-  clearInterval(battle.cdTimer); clearInterval(battle.tickTimer); clearInterval(battle.botTimer);
+  clearInterval(battle.cdTimer); clearInterval(battle.tickTimer); clearInterval(battle.botTimer); clearInterval(battle.pollTimer);
+  closeRoomChannel();
   battle.active = false; battle.room = null;
   document.getElementById("battleRoot").hidden = true;
   if (goToShell) {
@@ -4426,7 +4570,8 @@ function onLiveBattleRoomUpdate(freshRoom) {
   if (freshRoom.status === "finished" && !battle.rewardProcessed) {
     finalizeBattleRewards();
   }
-  renderBattleScreen();
+  if (prevStatus === freshRoom.status && freshRoom.status === "playing" && !battle.done) updateBattleBars();
+  else renderBattleScreen();
 }
 
 function beginBattleCountdown() {
@@ -4494,7 +4639,7 @@ async function answerBattleQuestion(optIdx) {
     return;
   }
 
-  // Correct answer: advance immediately!
+  // Correct answer: advance immediately and render at once; the network follows in the background
   battle.penaltyMsg = "";
   battle.score++;
   battle.idx++;
@@ -4504,56 +4649,70 @@ async function answerBattleQuestion(optIdx) {
   const isHost = battle.role === "host";
 
   if (isHost) {
-    r.host_progress = battle.idx;
-    r.host_score = battle.score;
+    r.host_progress = battle.idx; r.host_score = battle.score;
     if (finishedNow) { r.host_done = true; r.host_finish_ms = elapsed; battle.done = true; }
   } else {
-    r.guest_progress = battle.idx;
-    r.guest_score = battle.score;
+    r.guest_progress = battle.idx; r.guest_score = battle.score;
     if (finishedNow) { r.guest_done = true; r.guest_finish_ms = elapsed; battle.done = true; }
   }
 
-  const winPatch = finishedNow ? checkBattleWinner(r) : null;
-
-  if (!battle.isBot && supaClient) {
-    const patch = isHost
-      ? { host_progress: r.host_progress, host_score: r.host_score, host_done: r.host_done, host_finish_ms: r.host_finish_ms, updated_at: new Date().toISOString() }
-      : { guest_progress: r.guest_progress, guest_score: r.guest_score, guest_done: r.guest_done, guest_finish_ms: r.guest_finish_ms, updated_at: new Date().toISOString() };
-    if (winPatch) Object.assign(patch, winPatch);
-    const { data } = await supaClient.from("battle_rooms").update(patch).eq("id", r.id).select("*").maybeSingle();
-    if (data) battle.room = data;
+  if (battle.isBot || !supaClient) {
+    if (finishedNow) checkBattleWinner(r);
+    if (r.status === "finished" && !battle.rewardProcessed) finalizeBattleRewards();
+    renderBattleScreen();
+    return;
   }
 
-  if (battle.room.status === "finished" && !battle.rewardProcessed) {
-    finalizeBattleRewards();
+  renderBattleScreen();                                   // instant feedback, no waiting for the server
+  sendRoom("prog", { rid: r.id, uid: getCurrentUser().id, progress: battle.idx, score: battle.score, done: finishedNow });
+  const me = isHost ? "host" : "guest";
+  const patch = { [me + "_progress"]: battle.idx, [me + "_score"]: battle.score, [me + "_done"]: finishedNow, [me + "_finish_ms"]: finishedNow ? elapsed : null };
+  const snap = Object.assign({}, r, patch);
+  const win = finishedNow ? computeBattleWinner(snap) : null;
+  if (win) Object.assign(patch, win);
+  if (finishedNow) {
+    // final write goes out immediately (never queued behind progress writes); the DB keeps an earlier winner if there is one
+    try {
+      const { data } = await supaClient.from("battle_rooms").update(patch).eq("id", r.id).neq("status", "finished").select("*").maybeSingle();
+      if (!battle.active || battle.room?.id !== r.id) return;
+      if (data) onLiveBattleRoomUpdate(mergeRoom(data)); else await fetchRoomNow();
+    } catch { fetchRoomNow(); }
+  } else {
+    battle.pending = patch;                                // only the newest progress is ever sent
+    if (!battle.sending) {
+      battle.sending = true;
+      (async () => {
+        while (battle.pending && battle.active && battle.room?.id === r.id) {
+          const p = battle.pending; battle.pending = null;
+          try { await supaClient.from("battle_rooms").update(p).eq("id", r.id).eq(me + "_done", false); } catch {}
+        }
+        battle.sending = false;
+      })();
+    }
   }
-  renderBattleScreen();
+}
+
+function computeBattleWinner(r) {
+  let winnerId = null, winnerName = null;
+  if (r.host_done && !r.guest_done) { winnerId = r.host_id; winnerName = r.host_name; }
+  else if (r.guest_done && !r.host_done) { winnerId = r.guest_id; winnerName = r.guest_name; }
+  else if (r.host_done && r.guest_done) {
+    if ((r.host_finish_ms || 9e9) <= (r.guest_finish_ms || 9e9)) { winnerId = r.host_id; winnerName = r.host_name; }
+    else { winnerId = r.guest_id; winnerName = r.guest_name; }
+  }
+  return winnerId ? { status: "finished", winner_id: winnerId, winner_name: winnerName } : null;
 }
 
 function checkBattleWinner(r) {
   if (r.status === "finished") return null;
-  // First player to finish all questions accurately wins immediately!
-  let winnerId = null, winnerName = null;
-  if (r.host_done && !r.guest_done) {
-    winnerId = r.host_id; winnerName = r.host_name;
-  } else if (r.guest_done && !r.host_done) {
-    winnerId = r.guest_id; winnerName = r.guest_name;
-  } else if (r.host_done && r.guest_done) {
-    if ((r.host_finish_ms || 9e9) <= (r.guest_finish_ms || 9e9)) {
-      winnerId = r.host_id; winnerName = r.host_name;
-    } else {
-      winnerId = r.guest_id; winnerName = r.guest_name;
-    }
-  }
-  if (!winnerId) return null;
-  r.status = "finished";
-  r.winner_id = winnerId;
-  r.winner_name = winnerName;
-  return { status: "finished", winner_id: winnerId, winner_name: winnerName };
+  const w = computeBattleWinner(r);
+  if (!w) return null;
+  Object.assign(r, w);
+  return w;
 }
 
 function finalizeBattleRewards() {
-  clearInterval(battle.tickTimer); clearInterval(battle.botTimer);
+  clearInterval(battle.tickTimer); clearInterval(battle.botTimer); clearInterval(battle.pollTimer);
   battle.rewardProcessed = true;
   const u = getCurrentUser(), r = battle.room;
   if (!u || !r) return;
@@ -4609,10 +4768,10 @@ function renderBattleScreen() {
           <div class="av-framed frame-${esc(r.host_frame || "default")}" style="width:46px;height:46px;font-size:22px;border-radius:14px">${esc(r.host_avatar || "🩺")}</div>
           <div style="min-width:0;flex:1">
             <b style="display:block;font-size:15px">${esc(r.host_name)} ${r.host_id === u.id ? `<span class="badge">${ar("أنت", "You")}</span>` : ""}</b>
-            <small class="mu">${esc(r.host_title || "")} · ${r.host_progress}/${r.q_count}</small>
+            <small class="mu">${esc(r.host_title || "")} · <span id="btlHProg">${r.host_progress || 0}/${r.q_count}</span></small>
           </div>
         </div>
-        <div class="pbar" style="height:10px"><i class="ok" style="width:${hPct}%"></i></div>
+        <div class="pbar" style="height:10px"><i class="ok" id="btlHBar" style="width:${hPct}%;transition:width .25s ease"></i></div>
       </div>
 
       <div style="text-align:center">
@@ -4625,10 +4784,10 @@ function renderBattleScreen() {
           <div class="av-framed frame-${esc(r.guest_frame || "default")}" style="width:46px;height:46px;font-size:22px;border-radius:14px">${esc(r.guest_avatar || "❓")}</div>
           <div style="min-width:0;flex:1">
             <b style="display:block;font-size:15px">${r.guest_name ? esc(r.guest_name) : ar("في انتظار الخصم...", "Waiting for opponent...")} ${r.guest_id === u.id ? `<span class="badge">${ar("أنت", "You")}</span>` : ""}</b>
-            <small class="mu">${esc(r.guest_title || "")} · ${r.guest_progress || 0}/${r.q_count}</small>
+            <small class="mu">${esc(r.guest_title || "")} · <span id="btlGProg">${r.guest_progress || 0}/${r.q_count}</span></small>
           </div>
         </div>
-        <div class="pbar" style="height:10px"><i class="warn" style="width:${gPct}%"></i></div>
+        <div class="pbar" style="height:10px"><i class="warn" id="btlGBar" style="width:${gPct}%;transition:width .25s ease"></i></div>
       </div>
     </div>`;
 
@@ -4692,7 +4851,10 @@ function renderBattleScreen() {
 
   // Playing Phase
   const q = battle.questions[battle.idx];
-  if (!q) return;
+  if (!q) {
+    root.innerHTML = `${vsHeader}<div class="card" style="text-align:center;padding:34px 20px"><div style="font-size:44px">⏱️</div><b>${ar("خلصت كل الأسئلة! جاري تسجيل النتيجة…", "All answered! Recording the result…")}</b></div>`;
+    return;
+  }
   const [stem, opts] = q;
   const qDir = isEnText(stem) ? "ltr" : (UI.lang === "ar" ? "rtl" : "ltr");
   const isLocked = Date.now() < battle.lockedUntil;
@@ -4724,7 +4886,7 @@ document.getElementById("battleRoot").addEventListener("click", e => {
   const act = b.dataset.btl;
   if (act === "pick") answerBattleQuestion(+b.dataset.val);
   else if (act === "cancel") cancelLiveBattleRoom(battle.room?.id);
-  else if (act === "exit") exitBattleScreen(true);
+  else if (act === "exit") { (battle.room?.status === "finished" || battle.isBot) ? exitBattleScreen(true) : leaveBattle(); }
   else if (act === "toProfile") { tab = "profile"; exitBattleScreen(true); }
 });
 
