@@ -862,6 +862,7 @@ function profileToUser(p) {
 }
 
 /* ---------- state ---------- */
+let _recovery = /type=recovery/.test(location.hash);
 let serverRole = null;            // set ONLY from the server-side profile row; never from localStorage
 let adminStats = {}, lecAvgs = {};
 let contentMode = "legacy";       // legacy (single JSON row) | split (one row per week, gated by RLS)
@@ -966,8 +967,10 @@ async function initSupabase() {
     supaClient.auth.onAuthStateChange((event, sess) => {
       // never await supabase calls inside this callback (deadlock): defer
       setTimeout(async () => {
+        if (event === "PASSWORD_RECOVERY") { _recovery = true; if (currentUserId) openRecoveryModal(); }
         if (event === "SIGNED_OUT") { if (currentUserId) { resetSessionState(); renderRoot(); } return; }
-        if (event === "SIGNED_IN" && sess?.user && sess.user.id !== currentUserId) { await handleSupabaseUser(sess.user, true); renderRoot(); }
+        if ((event === "SIGNED_IN" || event === "PASSWORD_RECOVERY") && sess?.user && sess.user.id !== currentUserId) { await handleSupabaseUser(sess.user, true); renderRoot(); }
+        if (_recovery && currentUserId) openRecoveryModal();
       }, 0);
     });
   } catch { cloudMode = "local"; }
@@ -1384,6 +1387,7 @@ function renderAuth() {
         <button type="submit" class="btn-primary btn-lg btn-block mt-2">
           ${authMode === "login" ? ar("دخول للمنصة", "Sign In to Platform") : ar("إنشاء حساب طالب", "Register Student Account")}
         </button>
+        ${authMode === "login" ? `<button type="button" class="btn-ghost btn-sm btn-block mt-1" data-auth="forgot">${ar("نسيت كلمة المرور؟", "Forgot password?")}</button>` : ""}
       </form>
 
 
@@ -1427,6 +1431,15 @@ document.getElementById("authRoot").addEventListener("click", async e => {
   const act = b.dataset.auth;
   if (act === "lang") { UI.lang = UI.lang === "ar" ? "en" : "ar"; persistLocal(); renderRoot(); }
   else if (act === "theme") { UI.theme = UI.theme === "dark" ? "light" : "dark"; persistLocal(); renderRoot(); }
+  else if (act === "forgot") {
+    if (cloudMode !== "supabase" || !supaClient) return toast(ar("تعذر الاتصال بالخادم.", "Cannot reach the server."));
+    const email = (document.getElementById("aEmail")?.value || "").trim().toLowerCase();
+    if (!/^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(email)) return toast(ar("اكتب بريدك الإلكتروني في الخانة الأولى الأول.", "Enter your email first."));
+    if (Date.now() - (window._lastReset || 0) < 60000) return toast(ar("استنى دقيقة قبل ما تطلب رابط تاني.", "Wait a minute before requesting another link."));
+    window._lastReset = Date.now();
+    await supaClient.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin + window.location.pathname });
+    toast(ar("لو البريد مسجّل هيوصلك رابط تغيير الباسورد. افتحه على طول.", "If the email exists, a reset link was sent. Open it right away."));
+  }
   else if (act === "mode") { authMode = b.dataset.val === "register" ? "register" : "login"; renderAuth(); }
   else if (act === "google") {
     if (cloudMode !== "supabase" || !supaClient) return toast(ar("تعذر الاتصال بالخادم.", "Cannot reach the server."));
@@ -1463,6 +1476,28 @@ document.getElementById("authRoot").addEventListener("submit", async e => {
     }
   } finally { if (btn) btn.disabled = false; }
 });
+
+function openRecoveryModal() {
+  if (document.getElementById("recPass1")) return;
+  openModal(`
+    <div class="modal-head"><h3>${ar("اكتب كلمة مرور جديدة", "Set a new password")}</h3></div>
+    <label class="field-label">${ar("كلمة المرور الجديدة", "New password")}</label>
+    <input id="recPass1" type="password" minlength="8" maxlength="72" autocomplete="new-password">
+    <label class="field-label">${ar("أعد كتابتها", "Repeat it")}</label>
+    <input id="recPass2" type="password" minlength="8" maxlength="72" autocomplete="new-password">
+    <div class="mu" style="font-size:12px;margin-top:6px">${ar("٨ حروف على الأقل، فيها حروف وأرقام.", "8+ chars with letters and digits.")}</div>
+    <button class="btn-primary btn-lg btn-block mt-2" data-modal="setNewPass">${ar("حفظ كلمة المرور", "Save password")}</button>`);
+}
+async function submitNewPassword() {
+  const a = document.getElementById("recPass1").value, b = document.getElementById("recPass2").value;
+  if (a !== b) return toast(ar("الكلمتين مش زي بعض.", "Passwords do not match."));
+  if (a.length < 8 || a.length > 72 || !/[A-Za-z\u0600-\u06FF]/.test(a) || !/\d/.test(a)) return toast(ar("كلمة المرور لازم 8 حروف على الأقل وفيها حروف وأرقام.", "Password: 8+ chars with letters and digits."));
+  const { error } = await supaClient.auth.updateUser({ password: a });
+  if (error) return toast(ar("تعذر تغيير الباسورد. اطلب رابط جديد وجرّب تاني.", "Could not change the password. Request a new link."));
+  _recovery = false;
+  try { history.replaceState(null, "", location.pathname); } catch {}
+  closeModal(); toast(ar("تم تغيير كلمة المرور ✓", "Password changed ✓"));
+}
 
 /* ==========================================================================
    7. APP SHELL & VIEWS
@@ -3044,7 +3079,8 @@ document.getElementById("modalRoot").addEventListener("click", async e => {
   if (e.target.dataset.modal === "backdrop" || e.target.closest("[data-modal='close']")) { closeModal(); return; }
   const b = e.target.closest("[data-modal]"); if (!b) return;
   const act = b.dataset.modal, val = b.dataset.val;
-  if (act === "copyPrompt") { copyText(AI_PROMPT); }
+  if (act === "setNewPass") { await submitNewPassword(); }
+  else if (act === "copyPrompt") { copyText(AI_PROMPT); }
   else if (act === "saveNewLec") {
     const wi = +document.getElementById("mLecWeek").value, title = document.getElementById("mLecTitle").value.trim(), subject = document.getElementById("mLecSubj").value.trim(), time = document.getElementById("mLecTime").value.trim(), jtxt = document.getElementById("mLecJson").value.trim();
     let qs = []; if (jtxt) { try { qs = parseQuizJSON(jtxt).questions; } catch (err) { return toast(err.message); } }
@@ -3080,7 +3116,7 @@ document.addEventListener("keydown", e => {
 loadDB();
 window.addEventListener("pagehide", flushNow);
 document.addEventListener("visibilitychange", () => { if (document.hidden) flushNow(); });
-initSupabase().then(() => renderRoot());
+initSupabase().then(() => { renderRoot(); if (_recovery && currentUserId) openRecoveryModal(); });
 </script>
 </body>
 </html>
