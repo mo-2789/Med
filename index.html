@@ -1121,7 +1121,7 @@ function pickSettings(o) {
   if (typeof o.allowSignup === "boolean") r.allowSignup = o.allowSignup;
   if (typeof o.platformLocked === "boolean") r.platformLocked = o.platformLocked;
   if (typeof o.singleDevice === "boolean") r.singleDevice = o.singleDevice;
-  if (o.examFeedback === "instant" || o.examFeedback === "end") r.examFeedback = o.examFeedback;
+  if (o.examFeedback === "instant" || o.examFeedback === "end" || o.examFeedback === "confirm") r.examFeedback = o.examFeedback;
   if (typeof o.adminEmail === "string") r.adminEmail = o.adminEmail.slice(0, 254);
   if (Array.isArray(o.weekIds)) r.weekIds = o.weekIds.slice(0, 200).map(sid).filter(Boolean);
   if (typeof o.battlesEnabled === "boolean") r.battlesEnabled = o.battlesEnabled;
@@ -2464,8 +2464,8 @@ function renderAdminSettings() {
       </div>
       <div class="card">
         <h3 style="margin:0 0 8px;font-size:16px">${ar("تصحيح الأسئلة للطلاب", "Question feedback for students")}</h3>
-        <p style="opacity:.8;font-size:13px;margin:0 0 12px">${DB.settings.examFeedback === "instant" ? ar("الحالي: الطالب يعرف الإجابة الصح والغلط في وقتها.", "Current: students see right/wrong immediately.") : ar("الحالي: الطالب يحل ويسلّم، والنتيجة بعد التسليم.", "Current: students answer, submit, then see results.")}</p>
-        <button class="btn-soft" data-act="toggleFeedback">${DB.settings.examFeedback === "instant" ? ar("غيّر لـ: التصحيح بعد التسليم", "Switch to: results after submit") : ar("غيّر لـ: التصحيح الفوري", "Switch to: instant feedback")}</button>
+        <p style="opacity:.8;font-size:13px;margin:0 0 12px">${DB.settings.examFeedback === "instant" ? ar("الحالي: الطالب يعرف الإجابة الصح والغلط في وقتها.", "Current: students see right/wrong immediately.") : DB.settings.examFeedback === "confirm" ? ar("الحالي: الطالب يختار الإجابة ويضغط تأكيد ليشوف النتيجة، أو يكمل للتالي بدون ما يشوفها.", "Current: students pick, then press Confirm to see the result, or skip ahead without seeing it.") : ar("الحالي: الطالب يحل ويسلّم، والنتيجة بعد التسليم.", "Current: students answer, submit, then see results.")}</p>
+        <button class="btn-soft" data-act="toggleFeedback">${DB.settings.examFeedback === "instant" ? ar("غيّر لـ: التأكيد عند الطلب", "Switch to: confirm on demand") : DB.settings.examFeedback === "confirm" ? ar("غيّر لـ: التصحيح بعد التسليم", "Switch to: results after submit") : ar("غيّر لـ: التصحيح الفوري", "Switch to: instant feedback")}</button>
       </div>
       <div class="card">
         <h3 style="margin:0 0 12px;font-size:16px">${ar("إعدادات المنصة العامة", "Platform General Settings")}</h3>
@@ -2829,7 +2829,7 @@ const exam = {
   tool: null, hlColor: "rgba(250, 204, 21, 0.42)", penColor: "#38bdf8",
   qScale: 1, limitSec: 0, elapsedSec: 0, paused: false, timerId: null,
   finished: false, recorded: false, confirmEnd: false, navFilter: "all", revFilter: "all",
-  calcOpen: false, calcVal: "0"
+  calcOpen: false, calcVal: "0", confirmMode: false, confirmed: {}
 };
 
 async function checkAccountBeforeExam() {
@@ -2871,7 +2871,7 @@ function readExamDraft(key) {
 function saveExamDraft() {
   if (!exam.active || exam.finished || !exam._draftKey) return;
   try {
-    localStorage.setItem(exam._draftKey, JSON.stringify({ v: 1, n: exam.list.length, ans: exam.ans, sk: exam.sk, fl: exam.fl, hd: exam.hd,
+    localStorage.setItem(exam._draftKey, JSON.stringify({ v: 1, n: exam.list.length, ans: exam.ans, sk: exam.sk, fl: exam.fl, hd: exam.hd, cf: exam.confirmed,
       idx: exam.idx, elapsed: exam.elapsedSec, order: exam.list.map(q => q[5] || null), ts: Date.now() }));
   } catch {}
 }
@@ -2885,7 +2885,7 @@ function applyExamDraft(d) {
     exam.list = rebuilt;
   }
   exam.ans = d.ans.slice(0, N);
-  exam.sk = Array.isArray(d.sk) ? d.sk : []; exam.fl = Array.isArray(d.fl) ? d.fl : []; exam.hd = Array.isArray(d.hd) ? d.hd : [];
+  exam.sk = Array.isArray(d.sk) ? d.sk : []; exam.fl = Array.isArray(d.fl) ? d.fl : []; exam.hd = Array.isArray(d.hd) ? d.hd : []; exam.confirmed = (d.cf && typeof d.cf === "object") ? d.cf : {};
   exam.idx = Math.max(0, Math.min(N - 1, d.idx | 0));
   exam.elapsedSec = Math.max(0, d.elapsed | 0);
 }
@@ -2906,11 +2906,12 @@ function startExamSessionNow(opts) {
   if (!list.length) return toast(ar("لا توجد أسئلة.", "No questions available."));
   Object.assign(exam, {
     active: true, title, scope, meta, list,
-    mode: (!isAdmin() && DB.settings.examFeedback) ? (DB.settings.examFeedback === "instant" ? "tutor" : "exam") : UI.mode,
+    mode: (!isAdmin() && DB.settings.examFeedback) ? (DB.settings.examFeedback === "end" ? "exam" : "tutor") : UI.mode,
     idx: 0, ans: [], sk: [], fl: [], hd: [], struck: {}, ink: {},
     tool: null, limitSec: Math.max(60, Math.round((limitMin || list.length) * 60)),
     elapsedSec: 0, paused: false, finished: false, recorded: false, confirmEnd: false,
-    navFilter: "all", revFilter: "all", calcOpen: false
+    navFilter: "all", revFilter: "all", calcOpen: false,
+    confirmMode: !isAdmin() && DB.settings.examFeedback === "confirm", confirmed: {}
   });
   { const uu = getCurrentUser();
     exam._submitted = false; exam.pointsAwarded = 0;
@@ -3013,7 +3014,9 @@ function renderExam() {
   if (exam.finished) { renderExamResults(root); return; }
   saveExamDraft();
   const N = exam.list.length, k = exam.idx, [stem, opts, cor, exp, tip] = exam.list[k];
-  const sel = exam.ans[k], hasAns = sel != null, reveal = hasAns && exam.mode === "tutor";
+  const sel = exam.ans[k], hasAns = sel != null;
+  const confirmPending = !!exam.confirmMode && hasAns && !exam.confirmed[k];
+  const reveal = hasAns && exam.mode === "tutor" && !confirmPending;
   const s = examStats(), qDir = isEnText(stem) ? "ltr" : (UI.lang === "ar" ? "rtl" : "ltr");
   const curStruck = exam.struck[k] || {};
   const noteVal = ensureUserProgress(getCurrentUser().id).notes[noteKeyFor(k)] || "";
@@ -3053,7 +3056,7 @@ function renderExam() {
               const isUn = exam.ans[idx] == null, isWr = !isUn && exam.ans[idx] !== qi[2], isFl = !!exam.fl[idx];
               const show = exam.navFilter === "all" || (exam.navFilter === "un" && isUn) || (exam.navFilter === "fl" && isFl);
               let cls = idx === k ? "cur " : "";
-              if (!isUn) cls += exam.mode === "exam" ? "an " : (isWr ? "no " : "ok ");
+              if (!isUn) cls += (exam.mode === "exam" || (exam.confirmMode && !exam.confirmed[idx])) ? "an " : (isWr ? "no " : "ok ");
               else if (exam.sk[idx] && idx !== k) cls += "sk ";
               if (isFl) cls += "fl "; if (exam.hd[idx]) cls += "hd ";
               return `<button class="${cls}" ${show ? "" : "hidden"} data-ex="jump" data-val="${idx}">${idx + 1}</button>`;
@@ -3101,6 +3104,7 @@ function renderExam() {
         <div class="exam-nav-bar">
           <button data-ex="prev" ${k === 0 ? "disabled" : ""}>${ar("السابق", "Prev")}</button>
           <button data-ex="nextUn">${ar("التالي غير المحلول", "Next Unans")}</button>
+          ${confirmPending ? `<button class="btn-ok" data-ex="confirm">${ar("تأكيد الإجابة", "Confirm")}</button>` : ""}
           <button class="btn-primary" data-ex="next">${k === N - 1 ? ar("تسليم الامتحان", "Finish") : ar("التالي", "Next")}</button>
         </div>
       </section>
@@ -3109,7 +3113,7 @@ function renderExam() {
         <div class="exam-panel">
           <h4>${IC.exam} ${ar("ملخص الجلسة", "Overview")}</h4>
           <div class="ov-row"><span>${ar("تم حله", "Answered")}</span><b>${s.a} / ${N}</b></div>
-          <div class="ov-row"><span>${ar("صحيح", "Correct")}</span><b>${exam.mode === "exam" ? "—" : s.c}</b></div>
+          <div class="ov-row"><span>${ar("صحيح", "Correct")}</span><b>${exam.mode === "exam" ? "—" : exam.confirmMode ? exam.list.filter((q, i) => exam.confirmed[i] && exam.ans[i] === q[2]).length : s.c}</b></div>
           <div class="ov-row"><span>${ar("معلم", "Flagged")}</span><b>${s.f}</b></div>
           <button class="btn-primary btn-block mt-2" data-ex="end">${exam.confirmEnd ? ar("اضغط تاني للتسليم", "Tap again to submit") : ar("تسليم الامتحان", "Submit Exam")}</button>
         </div>
@@ -3355,7 +3359,7 @@ document.getElementById("shell").addEventListener("click", async e => {
   else if (act === "stuPage") { stuPage = Math.max(0, +val || 0); renderApp(); }
   else if (act === "toggleSingleDevice" && isAdmin()) { DB.settings.singleDevice = DB.settings.singleDevice === false; saveDB(); renderApp(); }
   else if (act === "viewStudent" && isAdmin()) { openStudentReportModal(id); }
-  else if (act === "toggleFeedback" && isAdmin()) { DB.settings.examFeedback = DB.settings.examFeedback === "instant" ? "end" : "instant"; saveDB(); renderApp(); toast(ar("تم تغيير طريقة التصحيح ✓", "Feedback mode updated ✓")); }
+  else if (act === "toggleFeedback" && isAdmin()) { DB.settings.examFeedback = DB.settings.examFeedback === "instant" ? "confirm" : DB.settings.examFeedback === "confirm" ? "end" : "instant"; saveDB(); renderApp(); toast(ar("تم تغيير طريقة التصحيح ✓", "Feedback mode updated ✓")); }
   else if (act === "toggleLock" && isAdmin()) { DB.settings.platformLocked = !DB.settings.platformLocked; saveDB(); renderApp(); toast(DB.settings.platformLocked ? ar("تم قفل المنصة للطلاب", "Platform locked for students") : ar("تم فتح المنصة", "Platform unlocked")); }
   else if (act === "approvePlan" && isAdmin()) { approveStudent(id, val); }
   else if (act === "setWeeks" && isAdmin()) { setStudentWeeks(id); }
@@ -3591,6 +3595,7 @@ document.getElementById("examRoot").addEventListener("click", e => {
   const ex = b.dataset.ex, val = b.dataset.val, k = exam.idx, N = exam.list.length;
   if (ex === "pick") { exam.ans[k] = +val; exam.confirmEnd = false; renderExam(); }
   else if (ex === "strike") { exam.struck[k] = exam.struck[k] || {}; exam.struck[k][+val] = !exam.struck[k][+val]; renderExam(); }
+  else if (ex === "confirm") { exam.confirmed[k] = true; saveExamDraft(); renderExam(); }
   else if (ex === "flag") { exam.fl[k] = !exam.fl[k]; renderExam(); }
   else if (ex === "hard") { exam.hd[k] = !exam.hd[k]; renderExam(); }
   else if (ex === "tool") { exam.tool = exam.tool === val ? null : val; renderExam(); }
@@ -3662,7 +3667,7 @@ document.getElementById("modalRoot").addEventListener("click", async e => {
 document.addEventListener("keydown", e => {
   if (!exam.active || exam.finished || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
   const key = e.key.toLowerCase(), oi = "abcde".indexOf(key) >= 0 ? "abcde".indexOf(key) : "12345".indexOf(key);
-  if (oi >= 0 && key.length === 1 && oi < exam.list[exam.idx][1].length && (exam.mode === "exam" || exam.ans[exam.idx] == null)) { exam.ans[exam.idx] = oi; renderExam(); }
+  if (oi >= 0 && key.length === 1 && oi < exam.list[exam.idx][1].length && (exam.mode === "exam" || (exam.confirmMode ? !exam.confirmed[exam.idx] : exam.ans[exam.idx] == null))) { exam.ans[exam.idx] = oi; renderExam(); }
   else if (e.key === "ArrowRight" && exam.idx < exam.list.length - 1) { exam.idx++; renderExam(); }
   else if (e.key === "ArrowLeft" && exam.idx > 0) { exam.idx--; renderExam(); }
   else if (key === "f") { exam.fl[exam.idx] = !exam.fl[exam.idx]; renderExam(); }
