@@ -1108,7 +1108,7 @@ function sanitizeLec(l) {
 function sanitizeWeeks(ws) {
   if (!Array.isArray(ws)) return [];
   return ws.slice(0, 200).map(w => { w = w && typeof w === "object" ? w : {};
-    return { id: sid(w.id) || ("wk_" + rid()),
+    return { id: sid(w.id) || ("wk_" + rid()), title: capStr(w.title, 200),
       lec: (Array.isArray(w.lec) ? w.lec : []).slice(0, 2000).map(sanitizeLec),
       pr: (Array.isArray(w.pr) ? w.pr : []).slice(0, 500).map(p => { p = p && typeof p === "object" ? p : {}; return { id: sid(p.id) || ("pr_" + rid()), title: capStr(p.title, 200), subject: capStr(p.subject, 100), time: capStr(p.time, 100) }; }) };
   });
@@ -2525,7 +2525,7 @@ function viewWeeks() {
           <button class="week-hdr" data-act="toggleWeek" data-id="${w.id}">
             <div class="week-num">${wi + 1}</div>
             <div class="week-meta">
-              <b>${ar("الأسبوع", "Week")} ${wi + 1}</b>
+              <b>${w.title ? esc(w.title) : ar("الأسبوع", "Week") + " " + (wi + 1)}</b>
               <small>${w.lec.length} ${ar("محاضرات", "lectures")} · ${ar("إنجازك", "Your progress")} ${wp}%</small>
               <div class="pbar mt-1" style="max-width:280px"><i class="${barCls(wp)}" style="width:${wp}%"></i></div>
             </div>
