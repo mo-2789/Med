@@ -1103,7 +1103,8 @@ function sanitizeQ(x) {
 function sanitizeLec(l) {
   l = l && typeof l === "object" ? l : {};
   return { id: sid(l.id) || ("lec_" + rid()), title: capStr(l.title, 200), subject: capStr(l.subject, 100), time: capStr(l.time, 100),
-    q: (Array.isArray(l.q) ? l.q : []).slice(0, 2000).filter(Array.isArray).map(sanitizeQ) };
+    q: (Array.isArray(l.q) ? l.q : []).slice(0, 2000).filter(Array.isArray).map(sanitizeQ),
+    fc: (Array.isArray(l.fc) ? l.fc : []).slice(0, 300).filter(x => Array.isArray(x) && x.length >= 2).map(x => [capStr(x[0], 1000), capStr(x[1], 3000)]) };
 }
 function sanitizeWeeks(ws) {
   if (!Array.isArray(ws)) return [];
@@ -2587,6 +2588,15 @@ function renderLectureCard(l, wi, uid, admin) {
         }).join("")}
       </div>
 
+      ${(l.fc && l.fc.length) ? `
+        <div style="margin:4px 0 12px">
+          <div style="font-weight:800;font-size:14px;margin-bottom:8px">${ar("فلاش كارد الأسئلة المقالية", "Essay Flashcards")} · ${l.fc.length}</div>
+          ${l.fc.map((c, i) => `
+            <details style="margin:8px 0;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2)">
+              <summary style="cursor:pointer;font-weight:700;list-style:none">${i + 1}. ${esc(c[0])}</summary>
+              <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);line-height:1.7">${esc(c[1])}</div>
+            </details>`).join("")}
+        </div>` : ""}
       <div class="lec-quiz-bar">
         <div class="row" style="gap:8px;font-size:13px;font-weight:700">
           <span style="color:var(--ac-2)">${IC.exam}</span>
