@@ -2000,7 +2000,7 @@ function renderApp(animate = false) {
   renderShellChrome();
   const pg = document.getElementById("page");
   pg.className = animate ? "fade-in" : "";
-  const views = { home: viewHome, weeks: viewWeeks, battle: viewBattle, subjects: viewSubjects, practical: viewPractical, exam: viewExamBuilder, admin: viewAdmin, profile: viewProfile };
+  const views = { home: viewHome, weeks: viewWeeks, battle: viewBattle, subjects: viewSubjects, practical: viewPractical, marked: viewMarked, exam: viewExamBuilder, admin: viewAdmin, profile: viewProfile };
   if (tab === "admin" && !isAdmin()) tab = "home";
   pg.innerHTML = (views[tab] || viewHome)();
 }
@@ -2641,6 +2641,47 @@ function viewSubjects() {
 }
 
 /* ---------- VIEW: PRACTICAL ---------- */
+let markedKind = "s";
+function markedList(kind) {
+  const uid = getCurrentUser().id, pr = ensureUserProgress(uid), out = [];
+  allLectures().forEach(({ l, wi }) => l.q.forEach((q, qi) => {
+    const key = `${l.id}_${qi}`, m = (pr.marks || {})[key] || {};
+    const hit = kind === "n" ? !!(pr.notes || {})[key] : kind === "s" ? !!m.s : !!m.h;
+    if (hit) out.push({ key, q, wi, l, note: (pr.notes || {})[key] || "" });
+  }));
+  return out;
+}
+function viewMarked() {
+  const kind = markedKind;
+  const titles = { s: ar("الأسئلة المميزة", "Starred Questions"), h: ar("الأسئلة الصعبة", "Hard Questions"), n: ar("أسئلة عليها نوت", "Questions With Notes") };
+  const items = markedList(kind);
+  const L = ["A", "B", "C", "D", "E", "F"];
+  return `
+    <div class="sec-head mb-2" style="gap:10px;flex-wrap:wrap">
+      <button class="btn-ghost btn-sm" data-nav="home">${ar("رجوع", "Back")}</button>
+      <h1 class="page-title" style="margin:0">${titles[kind] || ""} <small style="font-size:14px;color:var(--mu)">(${items.length})</small></h1>
+    </div>
+    ${items.length ? items.map((it, n) => `
+      <div class="card" style="margin-bottom:14px">
+        <div class="row between mb-2" style="flex-wrap:wrap;gap:8px">
+          <span class="badge">${ar("الأسبوع", "Week")} ${it.wi + 1} · ${ar("محاضرة", "Lecture")}: ${esc(it.l.title)}</span>
+          ${kind !== "n" ? `<button class="btn-ghost btn-sm" data-act="unmarkQ" data-id="${it.key}" data-val="${kind}">${ar("إزالة العلامة", "Remove mark")}</button>` : ""}
+        </div>
+        <p style="font-weight:600;line-height:1.7;margin:0 0 10px">${n + 1}. ${esc(it.q[0])}</p>
+        <div style="display:grid;gap:6px">
+          ${it.q[1].map((opt, i) => {
+            const ok = i === it.q[2];
+            return `<div style="padding:8px 12px;border-radius:10px;border:1px solid ${ok ? "var(--ok)" : "var(--border)"};background:${ok ? "var(--ok-bg)" : "transparent"}">
+              <b>${L[i] || i + 1}</b> ${esc(opt)} ${ok ? `<span style="color:var(--ok);font-weight:700">✓ ${ar("الإجابة الصح", "Correct")}</span>` : ""}
+            </div>`;
+          }).join("")}
+        </div>
+        ${it.q[3] ? `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--surface-2,transparent);border:1px dashed var(--border);line-height:1.7">${esc(it.q[3])}</div>` : ""}
+        ${it.note ? `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--warn-bg);line-height:1.7"><b>${ar("نوتك:", "Your note:")}</b> ${esc(it.note)}</div>` : ""}
+      </div>`).join("") : `<div class="card"><p style="color:var(--mu);margin:0">${ar("مفيش أسئلة هنا لسه. علّم سؤال من جوه الامتحان وهيظهر هنا.", "Nothing here yet. Mark a question during an exam and it will show up here.")}</p></div>`}
+  `;
+}
+
 function viewPractical() {
   const admin = isAdmin(), p = ensureUserProgress(getCurrentUser().id);
   return `
@@ -3433,16 +3474,11 @@ document.getElementById("shell").addEventListener("click", async e => {
     startExamSession({ title: f.l.title + " · " + ar("الأخطاء", "Mistakes"), scope: ar("بنك الأخطاء", "Mistakes"), list, limitMin: list.length, meta: { type: "mis" } });
   }
   else if (act === "openMarked") {
-    const uid = getCurrentUser().id, pr = ensureUserProgress(uid), kind = id;
-    const titles = { s: ar("الأسئلة المميزة", "Starred"), h: ar("الأسئلة الصعبة", "Hard"), n: ar("أسئلة عليها نوت", "With notes") };
-    const list = [];
-    allLectures().forEach(({ l }) => l.q.forEach((q, qi) => {
-      const key = `${l.id}_${qi}`, m = (pr.marks || {})[key] || {};
-      const hit = kind === "n" ? !!(pr.notes || {})[key] : kind === "s" ? !!m.s : !!m.h;
-      if (hit) list.push([...q, [l.id, qi]]);
-    }));
-    if (!list.length) return toast(ar("مفيش أسئلة في الخانة دي لسه", "Nothing here yet"));
-    startExamSession({ title: titles[kind] || "", scope: ar("مجمعة", "Collected"), list: shuffle(list), limitMin: list.length, meta: { type: "mark", kind } });
+    markedKind = id; tab = "marked"; renderApp(true); window.scrollTo(0, 0); return;
+  }
+  else if (act === "unmarkQ") {
+    const field = val === "h" ? "h" : "s";
+    setMark(id, field, false); renderApp(true); return;
   }
   else if (act === "startAllMistakes") {
     const uid = getCurrentUser().id, list = [];
