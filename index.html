@@ -1064,7 +1064,7 @@ let cx = { sel: {}, src: "all", count: 20, mins: 20 };
 const capStr = (v, n) => String(v ?? "").slice(0, n);
 const sid = v => String(v ?? "").replace(/[^\w-]/g, "").slice(0, 64);
 const numIn = (v, d = 0, lo = -1e12, hi = 1e12) => { v = +v; return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
-function emptyProgress() { return { lec: {}, pr: {}, notes: {}, history: [], battleMeta: { played: 0, bestStreak: 0, fastWin: false, perfectBattle: false } }; }
+function emptyProgress() { return { lec: {}, pr: {}, notes: {}, marks: {}, history: [], battleMeta: { played: 0, bestStreak: 0, fastWin: false, perfectBattle: false } }; }
 function sanitizeProgress(p) {
   const out = emptyProgress();
   if (!p || typeof p !== "object") return out;
@@ -1081,6 +1081,7 @@ function sanitizeProgress(p) {
   }
   if (p.pr && typeof p.pr === "object") for (const [id, v] of Object.entries(p.pr).slice(0, 2000)) { const k = sid(id); if (k && v) out.pr[k] = 1; }
   if (p.notes && typeof p.notes === "object") for (const [id, v] of Object.entries(p.notes).slice(0, 3000)) { const k = sid(id); if (k && typeof v === "string" && v) out.notes[k] = v.slice(0, 2000); }
+  if (p.marks && typeof p.marks === "object") for (const [id, v] of Object.entries(p.marks).slice(0, 3000)) { const k = sid(id); if (k && v && typeof v === "object" && (v.s || v.h)) out.marks[k] = { s: v.s ? 1 : 0, h: v.h ? 1 : 0 }; }
   if (Array.isArray(p.history)) out.history = p.history.slice(0, 400).map(h => { h = h && typeof h === "object" ? h : {}; return {
     id: sid(h.id), title: capStr(h.title, 200), mode: h.mode === "exam" ? "exam" : "tutor", score: numIn(h.score, 0, 0, 100),
     correct: numIn(h.correct, 0, 0, 1e5), total: numIn(h.total, 0, 0, 1e5), durationSec: numIn(h.durationSec, 0, 0, 1e7), ts: numIn(h.ts, 0) }; });
@@ -2046,6 +2047,9 @@ function viewHome() {
           <button class="mode-tile" data-nav="exam"><div class="m-ico">${IC.exam}</div><b>${ar("امتحان مخصص", "Custom Exam")}</b><small>${ar("اختار المحاضرات وعدد الأسئلة والوقت", "Pick lectures, count & timer")}</small></button>
           <button class="mode-tile" data-act="startAllMistakes"><div class="m-ico" style="color:var(--no);background:var(--no-bg)">${IC.brain}</div><b>${ar("بنك أخطائي", "Mistakes Bank")}</b><small>${st.mistakes} ${ar("سؤال محفوظ للمراجعة", "saved questions")}</small></button>
           <button class="mode-tile" data-nav="practical"><div class="m-ico" style="color:var(--ok);background:var(--ok-bg)">${IC.practical}</div><b>${ar("العملي والسكاشن", "Practical & Labs")}</b><small>${ar("متابعة موضوعات العملي", "Track practical topics")}</small></button>
+          <button class="mode-tile" data-act="openMarked" data-id="s"><div class="m-ico" style="color:var(--warn);background:var(--warn-bg)">${IC.flag}</div><b>${ar("أسئلة مميزة", "Starred")}</b><small>${markCounts(user.id).s} ${ar("سؤال", "questions")}</small></button>
+          <button class="mode-tile" data-act="openMarked" data-id="h"><div class="m-ico" style="color:var(--no);background:var(--no-bg)">${IC.star}</div><b>${ar("أسئلة صعبة", "Hard")}</b><small>${markCounts(user.id).h} ${ar("سؤال", "questions")}</small></button>
+          <button class="mode-tile" data-act="openMarked" data-id="n"><div class="m-ico">${IC.edit}</div><b>${ar("أسئلة عليها نوت", "With notes")}</b><small>${markCounts(user.id).n} ${ar("سؤال", "questions")}</small></button>
         </div>
       </div>
 
@@ -2927,7 +2931,8 @@ function startExamSessionNow(opts) {
     exam._submitted = false; exam.pointsAwarded = 0;
     exam._draftKey = (uu && !isAdmin()) ? examDraftKey(uu.id, opts) : null;
     if (opts._resume && exam._draftKey) applyExamDraft(opts._resume);
-    if (opts._srvElapsed != null) exam.elapsedSec = opts._srvElapsed; }
+    if (opts._srvElapsed != null) exam.elapsedSec = opts._srvElapsed;
+    if (uu && !isAdmin() && !opts._resume) { const mk = ensureUserProgress(uu.id).marks || {}; exam.list.forEach((q, i) => { const r = q[5]; const m = r && mk[`${r[0]}_${r[1]}`]; if (m) { exam.fl[i] = !!m.s; exam.hd[i] = !!m.h; } }); } }
   document.body.classList.add("in-exam");
   document.getElementById("shell").hidden = true;
   document.getElementById("examRoot").hidden = false;
@@ -3018,6 +3023,22 @@ function finishExam() {
 }
 
 function noteKeyFor(k) { const r = exam.list[k]?.[5]; return r ? `${r[0]}_${r[1]}` : `tmp_${k}`; }
+function setMark(key, field, on) {
+  const u = getCurrentUser(); if (!u || isAdmin() || key.startsWith("tmp_")) return;
+  const p = ensureUserProgress(u.id); if (!p.marks) p.marks = {};
+  const m = p.marks[key] || { s: 0, h: 0 };
+  m[field] = on ? 1 : 0;
+  if (m.s || m.h) p.marks[key] = m; else delete p.marks[key];
+  saveDB();
+}
+function markCounts(uid) {
+  const p = ensureUserProgress(uid), mk = p.marks || {};
+  return {
+    s: Object.values(mk).filter(v => v && v.s).length,
+    h: Object.values(mk).filter(v => v && v.h).length,
+    n: Object.keys(p.notes || {}).filter(k => p.notes[k]).length
+  };
+}
 
 function renderExam() {
   const root = document.getElementById("examRoot");
@@ -3411,6 +3432,18 @@ document.getElementById("shell").addEventListener("click", async e => {
     const list = f.l.q.map((x, qi) => [...x, [f.l.id, qi]]).filter(x => lp.m[x[5][1]]);
     startExamSession({ title: f.l.title + " · " + ar("الأخطاء", "Mistakes"), scope: ar("بنك الأخطاء", "Mistakes"), list, limitMin: list.length, meta: { type: "mis" } });
   }
+  else if (act === "openMarked") {
+    const uid = getCurrentUser().id, pr = ensureUserProgress(uid), kind = id;
+    const titles = { s: ar("الأسئلة المميزة", "Starred"), h: ar("الأسئلة الصعبة", "Hard"), n: ar("أسئلة عليها نوت", "With notes") };
+    const list = [];
+    allLectures().forEach(({ l }) => l.q.forEach((q, qi) => {
+      const key = `${l.id}_${qi}`, m = (pr.marks || {})[key] || {};
+      const hit = kind === "n" ? !!(pr.notes || {})[key] : kind === "s" ? !!m.s : !!m.h;
+      if (hit) list.push([...q, [l.id, qi]]);
+    }));
+    if (!list.length) return toast(ar("مفيش أسئلة في الخانة دي لسه", "Nothing here yet"));
+    startExamSession({ title: titles[kind] || "", scope: ar("مجمعة", "Collected"), list: shuffle(list), limitMin: list.length, meta: { type: "mark", kind } });
+  }
   else if (act === "startAllMistakes") {
     const uid = getCurrentUser().id, list = [];
     allLectures().forEach(({ l }) => { const lp = getLecProg(uid, l.id); Object.keys(lp.m || {}).forEach(qi => { if (l.q[+qi]) list.push([...l.q[+qi], [l.id, +qi]]); }); });
@@ -3606,8 +3639,8 @@ document.getElementById("examRoot").addEventListener("click", e => {
   if (ex === "pick") { exam.ans[k] = +val; exam.confirmEnd = false; renderExam(); }
   else if (ex === "strike") { exam.struck[k] = exam.struck[k] || {}; exam.struck[k][+val] = !exam.struck[k][+val]; renderExam(); }
   else if (ex === "confirm") { exam.confirmed[k] = true; saveExamDraft(); renderExam(); }
-  else if (ex === "flag") { exam.fl[k] = !exam.fl[k]; renderExam(); }
-  else if (ex === "hard") { exam.hd[k] = !exam.hd[k]; renderExam(); }
+  else if (ex === "flag") { exam.fl[k] = !exam.fl[k]; setMark(noteKeyFor(k), "s", exam.fl[k]); renderExam(); }
+  else if (ex === "hard") { exam.hd[k] = !exam.hd[k]; setMark(noteKeyFor(k), "h", exam.hd[k]); renderExam(); }
   else if (ex === "tool") { exam.tool = exam.tool === val ? null : val; renderExam(); }
   else if (ex === "undoInk") { if (exam.ink[k]?.length) { exam.ink[k].pop(); setupExamInk(); } }
   else if (ex === "clearInk") { exam.ink[k] = []; setupExamInk(); }
@@ -3680,7 +3713,7 @@ document.addEventListener("keydown", e => {
   if (oi >= 0 && key.length === 1 && oi < exam.list[exam.idx][1].length && (exam.mode === "exam" || (exam.confirmMode ? !exam.confirmed[exam.idx] : exam.ans[exam.idx] == null))) { exam.ans[exam.idx] = oi; renderExam(); }
   else if (e.key === "ArrowRight" && exam.idx < exam.list.length - 1) { exam.idx++; renderExam(); }
   else if (e.key === "ArrowLeft" && exam.idx > 0) { exam.idx--; renderExam(); }
-  else if (key === "f") { exam.fl[exam.idx] = !exam.fl[exam.idx]; renderExam(); }
+  else if (key === "f") { exam.fl[exam.idx] = !exam.fl[exam.idx]; setMark(noteKeyFor(exam.idx), "s", exam.fl[exam.idx]); renderExam(); }
 });
 
 
