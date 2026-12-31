@@ -1273,9 +1273,12 @@ async function handleSupabaseUser(sUser, fresh) {
   const u = profileToUser(me);
   DB.users = [u]; currentUserId = u.id;
   _lastProfJson = JSON.stringify([u.name, u.phone, u.avatar]);
-  await loadMyProgress(u.id);
-  if (isAdmin() || (u.status === "active" && !subExpired(u))) { await loadContent(); await loadPoints(); }
-  if (!isAdmin() && me.device_token !== myDevice()) { try { await supaClient.from("profiles").update({ device_token: myDevice() }).eq("id", u.id); } catch {} }
+  const needContent = isAdmin() || (u.status === "active" && !subExpired(u));
+  const jobs = [loadMyProgress(u.id)];
+  if (needContent) jobs.push(loadContent());
+  await Promise.all(jobs);
+  if (needContent) await loadPoints();
+  if (!isAdmin() && me.device_token !== myDevice()) { supaClient.from("profiles").update({ device_token: myDevice() }).eq("id", u.id).then(() => {}, () => {}); }
   if (created) logActivity(u, "signup", ar("تسجيل حساب جديد", "New account"));
   else if (fresh) logActivity(u, "login", ar("تسجيل دخول", "Sign in"));
   loadLiveBroadcasts(true);
@@ -2047,8 +2050,8 @@ function viewHome() {
           <button class="mode-tile" data-nav="exam"><div class="m-ico">${IC.exam}</div><b>${ar("امتحان مخصص", "Custom Exam")}</b><small>${ar("اختار المحاضرات وعدد الأسئلة والوقت", "Pick lectures, count & timer")}</small></button>
           <button class="mode-tile" data-act="startAllMistakes"><div class="m-ico" style="color:var(--no);background:var(--no-bg)">${IC.brain}</div><b>${ar("بنك أخطائي", "Mistakes Bank")}</b><small>${st.mistakes} ${ar("سؤال محفوظ للمراجعة", "saved questions")}</small></button>
           <button class="mode-tile" data-nav="practical"><div class="m-ico" style="color:var(--ok);background:var(--ok-bg)">${IC.practical}</div><b>${ar("العملي والسكاشن", "Practical & Labs")}</b><small>${ar("متابعة موضوعات العملي", "Track practical topics")}</small></button>
-          <button class="mode-tile" data-act="openMarked" data-id="s"><div class="m-ico" style="color:var(--warn);background:var(--warn-bg)">${IC.flag}</div><b>${ar("أسئلة مميزة", "Starred")}</b><small>${markCounts(user.id).s} ${ar("سؤال", "questions")}</small></button>
-          <button class="mode-tile" data-act="openMarked" data-id="h"><div class="m-ico" style="color:var(--no);background:var(--no-bg)">${IC.star}</div><b>${ar("أسئلة صعبة", "Hard")}</b><small>${markCounts(user.id).h} ${ar("سؤال", "questions")}</small></button>
+          <button class="mode-tile" data-act="openMarked" data-id="s"><div class="m-ico" style="color:var(--warn);background:var(--warn-bg)">${IC.star}</div><b>${ar("أسئلة مميزة", "Starred")}</b><small>${markCounts(user.id).s} ${ar("سؤال", "questions")}</small></button>
+          <button class="mode-tile" data-act="openMarked" data-id="h"><div class="m-ico" style="color:var(--no);background:var(--no-bg)">${IC.brain}</div><b>${ar("أسئلة صعبة", "Hard")}</b><small>${markCounts(user.id).h} ${ar("سؤال", "questions")}</small></button>
           <button class="mode-tile" data-act="openMarked" data-id="n"><div class="m-ico">${IC.edit}</div><b>${ar("أسئلة عليها نوت", "With notes")}</b><small>${markCounts(user.id).n} ${ar("سؤال", "questions")}</small></button>
         </div>
       </div>
@@ -2973,7 +2976,7 @@ function startExamSessionNow(opts) {
     exam._draftKey = (uu && !isAdmin()) ? examDraftKey(uu.id, opts) : null;
     if (opts._resume && exam._draftKey) applyExamDraft(opts._resume);
     if (opts._srvElapsed != null) exam.elapsedSec = opts._srvElapsed;
-    if (uu && !isAdmin() && !opts._resume) { const mk = ensureUserProgress(uu.id).marks || {}; exam.list.forEach((q, i) => { const r = q[5]; const m = r && mk[`${r[0]}_${r[1]}`]; if (m) { exam.fl[i] = !!m.s; exam.hd[i] = !!m.h; } }); } }
+    if (uu && !opts._resume) { const mk = ensureUserProgress(uu.id).marks || {}; exam.list.forEach((q, i) => { const r = q[5]; const m = r && mk[`${r[0]}_${r[1]}`]; if (m) exam.hd[i] = !!m.h; }); } }
   document.body.classList.add("in-exam");
   document.getElementById("shell").hidden = true;
   document.getElementById("examRoot").hidden = false;
@@ -3065,13 +3068,14 @@ function finishExam() {
 
 function noteKeyFor(k) { const r = exam.list[k]?.[5]; return r ? `${r[0]}_${r[1]}` : `tmp_${k}`; }
 function setMark(key, field, on) {
-  const u = getCurrentUser(); if (!u || isAdmin() || key.startsWith("tmp_")) return;
+  const u = getCurrentUser(); if (!u || key.startsWith("tmp_")) return;
   const p = ensureUserProgress(u.id); if (!p.marks) p.marks = {};
   const m = p.marks[key] || { s: 0, h: 0 };
   m[field] = on ? 1 : 0;
   if (m.s || m.h) p.marks[key] = m; else delete p.marks[key];
-  saveDB();
+  saveDB(); flushNow();
 }
+function isStarred(key) { const u = getCurrentUser(); return !!(u && ensureUserProgress(u.id).marks?.[key]?.s); }
 function markCounts(uid) {
   const p = ensureUserProgress(uid), mk = p.marks || {};
   return {
@@ -3142,7 +3146,8 @@ function renderExam() {
           <canvas id="inkCanvas"></canvas>
           <div class="exam-toolbar">
             <button class="tb-btn ${exam.fl[k] ? "active-flag" : ""}" data-ex="flag">${IC.flag} ${ar("علامة", "Flag")}</button>
-            <button class="tb-btn ${exam.hd[k] ? "active-hard" : ""}" data-ex="hard">${IC.star} ${ar("صعب", "Hard")}</button>
+            <button class="tb-btn ${exam.hd[k] ? "active-hard" : ""}" data-ex="hard">${IC.brain} ${ar("صعب", "Hard")}</button>
+            <button class="tb-btn ${isStarred(noteKeyFor(k)) ? "active-flag" : ""}" data-ex="star">${IC.star} ${ar("مميز", "Star")}</button>
             <span class="tb-sep"></span>
             <button class="tb-btn ${exam.tool === "hl" ? "active" : ""}" data-ex="tool" data-val="hl">${IC.hl}</button>
             <button class="tb-btn ${exam.tool === "pen" ? "active" : ""}" data-ex="tool" data-val="pen">${IC.pen}</button>
@@ -3675,7 +3680,8 @@ document.getElementById("examRoot").addEventListener("click", e => {
   if (ex === "pick") { exam.ans[k] = +val; exam.confirmEnd = false; renderExam(); }
   else if (ex === "strike") { exam.struck[k] = exam.struck[k] || {}; exam.struck[k][+val] = !exam.struck[k][+val]; renderExam(); }
   else if (ex === "confirm") { exam.confirmed[k] = true; saveExamDraft(); renderExam(); }
-  else if (ex === "flag") { exam.fl[k] = !exam.fl[k]; setMark(noteKeyFor(k), "s", exam.fl[k]); renderExam(); }
+  else if (ex === "flag") { exam.fl[k] = !exam.fl[k]; renderExam(); }
+  else if (ex === "star") { const key = noteKeyFor(k), on = !isStarred(key); setMark(key, "s", on); renderExam(); toast(on ? ar("اتحفظ في الأسئلة المميزة", "Saved to starred") : ar("اتشال من المميزة", "Removed from starred")); }
   else if (ex === "hard") { exam.hd[k] = !exam.hd[k]; setMark(noteKeyFor(k), "h", exam.hd[k]); renderExam(); }
   else if (ex === "tool") { exam.tool = exam.tool === val ? null : val; renderExam(); }
   else if (ex === "undoInk") { if (exam.ink[k]?.length) { exam.ink[k].pop(); setupExamInk(); } }
@@ -3749,7 +3755,7 @@ document.addEventListener("keydown", e => {
   if (oi >= 0 && key.length === 1 && oi < exam.list[exam.idx][1].length && (exam.mode === "exam" || (exam.confirmMode ? !exam.confirmed[exam.idx] : exam.ans[exam.idx] == null))) { exam.ans[exam.idx] = oi; renderExam(); }
   else if (e.key === "ArrowRight" && exam.idx < exam.list.length - 1) { exam.idx++; renderExam(); }
   else if (e.key === "ArrowLeft" && exam.idx > 0) { exam.idx--; renderExam(); }
-  else if (key === "f") { exam.fl[exam.idx] = !exam.fl[exam.idx]; setMark(noteKeyFor(exam.idx), "s", exam.fl[exam.idx]); renderExam(); }
+  else if (key === "f") { exam.fl[exam.idx] = !exam.fl[exam.idx]; renderExam(); }
 });
 
 
